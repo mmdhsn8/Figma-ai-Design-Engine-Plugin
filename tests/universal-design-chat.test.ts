@@ -18,13 +18,14 @@ import { ONE_PIXEL_PNG } from "./visual-fixtures";
 import { CompanionClientError, type AuthorizedChatTurn } from "../src/ui/companion-client";
 import type { PluginToUIMessage } from "../src/shared/messages";
 import { FW7_BUILD_ID } from "../src/shared/fw7-feature";
+import { nativeRenderReceiptId } from "../src/shared/fw7-observability";
 import { chatTaskBridge } from "../src/ui/chat-task-bridge";
 import { selectChatExecutionRoute } from "../src/ui/universal-design-route";
 import { createDesignContextController } from "../src/plugin/design-context-controller";
 import multiScreenComposeReplay from "./fixtures/universal-provider-replay.json";
 import { CONTEXT_COMPONENT_KEY, prepareContextReuse } from "../src/plugin/design-context-reuse";
 import { FW2_FEATURE, type ContextTicket } from "../src/shared/design-context";
-import { NativeRenderBridgeError, taskContextRequest } from "../src/ui/design-program-bridge";
+import { NativeRenderBridgeError, taskContextRequest, type DesignProgramRenderProgress, type NativeRenderBridgeDiagnostic } from "../src/ui/design-program-bridge";
 import { utf8Bytes } from "../src/shared/generation-limits";
 import {
   DEFAULT_DESIGN_ENGINE,
@@ -621,13 +622,22 @@ function makeHarness(input: Case, options: {
   const deps = {
     model,
     execute: vi.fn(async () => { throw new Error("Universal creates must not invoke legacy native operation planning."); }),
-    save: vi.fn(async (snapshot: ChatTask) => { checkpoints.push(structuredClone(ChatTaskSchema.parse(snapshot))); }),
+    save: vi.fn(async (snapshot: ChatTask): Promise<void | { revision: { hash: string; bytes: number } }> => {
+      checkpoints.push(structuredClone(ChatTaskSchema.parse(snapshot)));
+      return { revision: { hash: "0123456789abcdef", bytes: JSON.stringify(snapshot).length } };
+    }),
     progress: vi.fn(),
     signal: stopController.signal,
     now: () => 1_000 + providerCall * 10,
     assertAuthorized: vi.fn(async () => { authChecks++; }),
     readContext: options.fw2 ? readContext : undefined,
-    renderProgram: vi.fn(async (program: DesignProgramV1, requestId: string, expectedRootNodeId?: string, contextTicket?: ContextTicket) => {
+    renderProgram: vi.fn(async (program: DesignProgramV1, requestId: string, expectedRootNodeId?: string, contextTicket?: ContextTicket,
+      _taskGeneration?: string, _signal?: AbortSignal, _onProgress?: (progress: DesignProgramRenderProgress) => void,
+      _onDiagnostic?: (diagnostic: NativeRenderBridgeDiagnostic) => void) => {
+      void _taskGeneration;
+      void _signal;
+      void _onProgress;
+      void _onDiagnostic;
       expect(requestId).toContain("_render_screen-");
       const latest = checkpoints.at(-1);
       expect(latest?.projectPlan).toBeDefined();
@@ -2323,6 +2333,73 @@ describe("universal design Chat route", () => {
     expect(firstScreenRenders[1]?.[2]).toBe(rootId);
     expect(h.checkpoints.at(-1)?.universalScreens?.every(({ status, nativeReadbackRevision }) =>
       status === "verified" && Boolean(nativeReadbackRevision))).toBe(true);
+  });
+
+  it("persists sanitized correlated native boundaries when a root is attached but its ACK times out", async () => {
+    const input = { ...onlineShopCase(), brief: "create 2 random screen" };
+    const h = makeHarness(input, { maxConcurrentModelCalls: 1 });
+    const actualRender = h.deps.renderProgram.getMockImplementation();
+    if (!actualRender) throw new Error("The fixture native renderer is not configured.");
+    h.deps.renderProgram.mockImplementationOnce(async (...args) => {
+      const [program, requestId, expectedRootNodeId, ticket, taskGeneration, signal, onProgress, onDiagnostic] = args;
+      onDiagnostic?.({ boundary: "ui_request_sent", outcome: "started", eventAtMs: Date.now(), uiBuildId: FW7_BUILD_ID });
+      onDiagnostic?.({ boundary: "ui_request_dispatched", outcome: "completed", eventAtMs: Date.now(), uiBuildId: FW7_BUILD_ID });
+      const response = await actualRender(program, requestId, expectedRootNodeId, ticket, taskGeneration, signal, onProgress, onDiagnostic);
+      if (!response.success || !response.nativeRootNodeId || !response.nativeParentNodeId || !response.adoptionOperationIds)
+        throw new Error("The fixture renderer did not attach a root for the diagnostic regression.");
+      const screenId = program.screens[0]!.id;
+      const receiptId = nativeRenderReceiptId({ requestId, taskId: h.task.id, screenId,
+        rootNodeId: response.nativeRootNodeId, operationIds: response.adoptionOperationIds });
+      let sequence = 0;
+      const emitProgress = (stage: string, detail: Partial<DesignProgramRenderProgress> = {}) => onProgress?.({
+        type: "design-program-render-progress", requestId, taskId: h.task.id, taskGeneration, screenId, stage,
+        sequence: ++sequence, eventAtMs: Date.now() + sequence, elapsedMs: sequence,
+        uiBuildId: FW7_BUILD_ID, pluginBuildId: FW7_BUILD_ID, pageId: response.nativeParentNodeId,
+        nativeRootNodeId: response.nativeRootNodeId, nativeParentNodeId: response.nativeParentNodeId,
+        nativeNodeCount: response.nativeNodeCount, receiptId, ...detail,
+      });
+      emitProgress("request_received");
+      emitProgress("font_loading_started");
+      emitProgress("font_loading_completed");
+      emitProgress("native_frame_created");
+      emitProgress("native_root_attached");
+      emitProgress("native_children_attached");
+      emitProgress("geometry_readback_attempt", { geometryCoverage: "incomplete", geometryAttempt: 2,
+        geometryReadbackDurationMs: 34, geometryFindingCount: 1, geometryFindings: [{
+          code: "native_text_bounds_unavailable", logicalRef: "saved-nav", nodeId: "text-node-01",
+          parentId: response.nativeRootNodeId, expectedLayout: { horizontalSizing: "HUG", verticalSizing: "HUG", textAutoResize: "WIDTH_AND_HEIGHT" },
+        }] });
+      emitProgress("geometry_verification_completed", { geometryCoverage: "complete", geometryAttempt: 3,
+        geometryReadbackDurationMs: 62, geometryFindingCount: 0 });
+      emitProgress("ack_dispatching");
+      onDiagnostic?.({ boundary: "ui_ack_timeout", outcome: "failed", eventAtMs: Date.now(), elapsedMs: 90_000,
+        uiBuildId: FW7_BUILD_ID, pluginBuildId: FW7_BUILD_ID, nativeRootNodeId: response.nativeRootNodeId,
+        nativeParentNodeId: response.nativeParentNodeId, pageId: response.nativeParentNodeId, receiptId,
+        rootAttached: true, ownershipValidated: false, lastProgressStage: "ack_dispatching", lastProgressSequence: sequence,
+        lastProgressAgeMs: 90_000, progressCount: sequence, absoluteBudgetMs: 90_000,
+        expectedNextBoundary: "ack_posted", rejectionStage: "ack_deadline", reasonCode: "render_absolute_deadline" });
+      throw new NativeRenderBridgeError("Simulated lost acknowledgement", "native_render_ack_timeout");
+    });
+
+    await expect(runChatTask(h.task, h.deps)).rejects.toThrow("Simulated lost acknowledgement");
+    const persisted = ChatTaskSchema.parse(JSON.parse(JSON.stringify(h.checkpoints.at(-1))));
+    const trace = persisted.universalMetrics?.traceEvents ?? [];
+    const boundaries = trace.filter((event) => event.event === "native_boundary");
+    const rootId = boundaries.find((event) => event.nativeStage === "native_root_attached")?.nativeRootNodeId;
+    expect(rootId).toBeTruthy();
+    expect(boundaries.some((event) => event.nativeBoundary === "ui_request_dispatched")).toBe(true);
+    expect(boundaries.some((event) => event.nativeStage === "font_loading_completed")).toBe(true);
+    expect(boundaries.some((event) => event.nativeStage === "geometry_verification_completed" && event.geometryCoverage === "complete")).toBe(true);
+    expect(boundaries.some((event) => event.nativeBoundary === "checkpoint_confirmed" && event.checkpointRevisionHash)).toBe(true);
+    expect(boundaries.find((event) => event.nativeBoundary === "ui_ack_timeout")).toMatchObject({
+      nativeRootNodeId: rootId, rootAttached: true, lastProgressStage: "ack_dispatching",
+      expectedNextBoundary: "ack_posted", rejectionStage: "ack_deadline",
+    });
+    const geometryAttempt = boundaries.find((event) => event.nativeStage === "geometry_readback_attempt");
+    expect(geometryAttempt?.geometryFindings?.[0]).toMatchObject({ nodeId: "text-node-01", logicalRef: "saved-nav",
+      code: "native_text_bounds_unavailable" });
+    expect(trace.length).toBeLessThanOrEqual(256);
+    expect(JSON.stringify(trace)).not.toContain(input.brief);
   });
 
   it("reports attached versus verified progress and resumes the same incomplete root through screen 02", async () => {

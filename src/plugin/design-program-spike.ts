@@ -16,6 +16,21 @@ const TOOL_REF_KEY = "fad.tool.logical-ref.v1";
 const DESIGN_REF_KEY = "fad.design.logical-ref";
 const BUILT_KEY = "fad.design.program-built.v1";
 
+function geometryProgressFindings(findings: readonly ProgramGeometryFinding[]) {
+  return findings.slice(0, 12).map((finding) => ({
+    code: finding.code,
+    nodeId: finding.nodeId,
+    ...(finding.logicalRef ? { logicalRef: finding.logicalRef } : {}),
+    ...(finding.parentId ? { parentId: finding.parentId } : {}),
+    ...(finding.expected ? { expectedBounds: { x: finding.expected.x, y: finding.expected.y,
+      width: finding.expected.width, height: finding.expected.height } } : {}),
+    ...(finding.observed ? { observedBounds: { x: finding.observed.x, y: finding.observed.y,
+      width: finding.observed.width, height: finding.observed.height } } : {}),
+    ...(finding.expectedLayout ? { expectedLayout: { ...finding.expectedLayout } } : {}),
+    ...(finding.observedLayout ? { observedLayout: { ...finding.observedLayout } } : {}),
+  }));
+}
+
 function activePageId(api: RendererFigmaApi): string {
   return (api.currentPage as RendererFigmaApi["currentPage"] & { id: string }).id;
 }
@@ -56,20 +71,34 @@ export async function renderDesignProgramLocal(
     return { success: false, code: "stale_document_scope", findings: [{ code: "stale_document_scope", path: "documentId", message: "The active Figma document or page changed before native rendering.", severity: "error" }] };
   }
   const parseStarted = Date.now();
+  scope.onProgress?.("program_validation_started");
   const assets = scope.assets ?? [];
   const allowedBrandAssetIds = new Set(assets.map(({ id }) => id));
   const schema = DesignProgramV1Schema.safeParse(value);
-  if (!schema.success) return { success: false, code: "invalid_program", findings: schema.error.issues.slice(0, 100).map((issue) => ({
-    code: "invalid_schema", path: issue.path.map(String).join(".") || "program", message: issue.message, severity: "error" as const,
-  })) };
+  if (!schema.success) {
+    scope.onProgress?.("program_validation_rejected", { durationMs: Math.max(0, Date.now() - parseStarted), findingCount: schema.error.issues.length });
+    return { success: false, code: "invalid_program", findings: schema.error.issues.slice(0, 100).map((issue) => ({
+      code: "invalid_schema", path: issue.path.map(String).join(".") || "program", message: issue.message, severity: "error" as const,
+    })) };
+  }
   const normalizedProgram = normalizeDesignProgramLayout(schema.data).program;
   const parsedProgram = parseDesignProgram(normalizedProgram, { allowedBrandAssetIds });
   const parseMs = Math.max(0, Date.now() - parseStarted);
-  if (!parsedProgram.success) return { success: false, code: "invalid_program", findings: parsedProgram.findings };
+  if (!parsedProgram.success) {
+    scope.onProgress?.("program_validation_rejected", { durationMs: parseMs, findingCount: parsedProgram.findings.length,
+      findingCodes: parsedProgram.findings.slice(0, 8).map(({ code }) => code) });
+    return { success: false, code: "invalid_program", findings: parsedProgram.findings };
+  }
+  scope.onProgress?.("program_validation_completed", { durationMs: parseMs });
+  scope.onProgress?.("program_compile_started");
   const compileStarted = Date.now();
   const compiled = compileDesignProgram(normalizedProgram, { assets, allowedBrandAssetIds });
   const compileMs = Math.max(0, Date.now() - compileStarted);
-  if (!compiled.success) return { success: false, code: "compile_rejected", findings: compiled.findings };
+  if (!compiled.success) {
+    scope.onProgress?.("program_compile_rejected", { durationMs: compileMs, findingCount: compiled.findings.length,
+      findingCodes: compiled.findings.slice(0, 8).map(({ code }) => code) });
+    return { success: false, code: "compile_rejected", findings: compiled.findings };
+  }
   scope.onProgress?.("program_compiled", { nodeCount: compiled.nodeCount, parseMs, compileMs });
   const semanticRoles = new Map(compiled.semanticRoles.map(({ logicalRef, role }) => [logicalRef, role]));
   const geometryFindings: ProgramGeometryFinding[] = [];
@@ -221,7 +250,7 @@ export async function renderDesignProgramLocal(
       progress("resume_geometry_completed", { screenId, nativeRootNodeId: candidate.id,
         nativeParentNodeId: candidate.parent?.id, nativeNodeCount: report.measuredNodes,
         coverage: report.coverage, attempts: report.attempts, durationMs: report.durationMs,
-        findingCount: report.findings.length });
+        findingCount: report.findings.length, geometryFindings: geometryProgressFindings(report.findings) });
       geometryReadbacks += report.attempts;
       geometryMs += report.durationMs;
       if (report.coverage !== "complete")
@@ -336,7 +365,8 @@ export async function renderDesignProgramLocal(
             recordGeometryAttempt(attempt, value);
             progress("geometry_readback_attempt", { screenId, nativeRootNodeId: root.id,
               nativeParentNodeId: root.parent?.id, nativeNodeCount: value.measuredNodes,
-              coverage: value.coverage, attempt, durationMs: value.durationMs, findingCount: value.findings.length });
+              coverage: value.coverage, attempt, durationMs: value.durationMs, findingCount: value.findings.length,
+              geometryFindings: geometryProgressFindings(value.findings) });
           },
         });
         if (FW4_GEOMETRY_ENABLED)
@@ -356,7 +386,8 @@ export async function renderDesignProgramLocal(
               recordGeometryAttempt(attempt, value);
               progress("geometry_readback_attempt", { screenId, nativeRootNodeId: root.id,
                 nativeParentNodeId: root.parent?.id, nativeNodeCount: value.measuredNodes,
-                coverage: value.coverage, attempt, durationMs: value.durationMs, findingCount: value.findings.length });
+                coverage: value.coverage, attempt, durationMs: value.durationMs, findingCount: value.findings.length,
+                geometryFindings: geometryProgressFindings(value.findings) });
             },
           });
           fw7Telemetry.record({ runId: taskId, taskId, screenId, boundary: "figma-api", kind: "native_readback_result",
@@ -388,6 +419,7 @@ export async function renderDesignProgramLocal(
         progress("geometry_verification_completed", { screenId, nativeRootNodeId: root.id,
           nativeParentNodeId: root.parent?.id, nativeNodeCount: report.measuredNodes,
           coverage: report.coverage, attempts: report.attempts, findingCount: report.findings.length,
+          geometryFindings: geometryProgressFindings(report.findings),
           durationMs: Math.max(0, Date.now() - geometryStartedAt) });
         const sizingCandidate = report.findings.length === 1 && report.findings[0]?.code === "native_layout_sizing_mismatch"
           ? report.findings[0] : undefined;

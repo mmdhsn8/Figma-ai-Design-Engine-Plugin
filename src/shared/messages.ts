@@ -32,6 +32,28 @@ const CheckpointRevisionSchema = z.object({
   bytes: z.number().int().nonnegative(),
 }).strict();
 
+const NativeGeometryBoundsDiagnosticSchema = z.object({
+  x: z.number().finite().min(-1_000_000).max(1_000_000),
+  y: z.number().finite().min(-1_000_000).max(1_000_000),
+  width: z.number().finite().min(0).max(1_000_000),
+  height: z.number().finite().min(0).max(1_000_000),
+}).strict();
+const NativeGeometryLayoutDiagnosticSchema = z.object({
+  horizontalSizing: z.string().regex(/^[A-Z_]{1,32}$/u),
+  verticalSizing: z.string().regex(/^[A-Z_]{1,32}$/u),
+  textAutoResize: z.string().regex(/^[A-Z_]{1,32}$/u).optional(),
+}).strict();
+export const NativeRenderGeometryFindingSchema = z.object({
+  code: z.string().regex(/^[a-z0-9_.-]{1,80}$/u),
+  logicalRef: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,119}$/u).optional(),
+  nodeId: z.string().min(1).max(100),
+  parentId: z.string().min(1).max(100).optional(),
+  expectedBounds: NativeGeometryBoundsDiagnosticSchema.optional(),
+  observedBounds: NativeGeometryBoundsDiagnosticSchema.optional(),
+  expectedLayout: NativeGeometryLayoutDiagnosticSchema.optional(),
+  observedLayout: NativeGeometryLayoutDiagnosticSchema.optional(),
+}).strict();
+
 const ChatTaskLoadMessageSchema = z
   .object({
     type: z.literal("chat-task-load"),
@@ -593,6 +615,7 @@ export const PluginToUISchema = z.discriminatedUnion("type", [
       taskGeneration: z.string().min(1).max(120).optional(),
       screenId: z.string().regex(/^screen-(?:0[1-9]|10)$/u),
       stage: z.string().regex(/^[a-z][a-z0-9_.-]{0,48}$/u),
+      activeStage: z.string().regex(/^[a-z][a-z0-9_.-]{0,48}$/u).optional(),
       sequence: z.number().int().positive().max(100_000),
       eventAtMs: z.number().int().nonnegative(),
       elapsedMs: z.number().int().nonnegative().max(86_400_000),
@@ -604,6 +627,12 @@ export const PluginToUISchema = z.discriminatedUnion("type", [
       nativeNodeCount: z.number().int().nonnegative().max(300).optional(),
       operationCount: z.number().int().nonnegative().max(10_000).optional(),
       receiptId: z.string().regex(/^nrr-[a-f0-9]{16}$/u).optional(),
+      geometryCoverage: z.enum(["complete", "incomplete"]).optional(),
+      geometryAttempt: z.number().int().min(1).max(20).optional(),
+      geometryReadbackDurationMs: z.number().int().nonnegative().max(86_400_000).optional(),
+      geometryFindingCount: z.number().int().nonnegative().max(100).optional(),
+      geometryFindings: z.array(NativeRenderGeometryFindingSchema).max(12).optional(),
+      diagnosticCodes: z.array(z.string().regex(/^[a-z0-9_.-]{1,80}$/u)).max(8).optional(),
     })
     .strict(),
   z

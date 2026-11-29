@@ -2,6 +2,7 @@ import { countDesignNodes, parseDesignText } from "../shared/schema";
 import { isMultiScreenInput, parseMultiScreenText } from "../shared/multi-screen-schema";
 import {
   UIToPluginSchema,
+  NativeRenderGeometryFindingSchema,
   type PluginToUIMessage,
   type UIToPluginMessage,
 } from "../shared/messages";
@@ -332,12 +333,34 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
       const progressParentNodeId = typeof details.nativeParentNodeId === "string" ? details.nativeParentNodeId : observedParentNodeId;
       const progressNodeCount = typeof details.nativeNodeCount === "number" ? details.nativeNodeCount : observedNodeCount;
       const progressOperationCount = typeof details.operationCount === "number" ? details.operationCount : nativeOperationCount;
+      const geometryCoverage: "complete" | "incomplete" | undefined = details.geometryCoverage === "complete" || details.geometryCoverage === "incomplete"
+        ? details.geometryCoverage : details.coverage === "complete" || details.coverage === "incomplete" ? details.coverage : undefined;
+      const geometryAttemptValue = details.geometryAttempt ?? details.attempt ?? details.attempts;
+      const geometryAttempt = typeof geometryAttemptValue === "number" && Number.isInteger(geometryAttemptValue) &&
+        geometryAttemptValue >= 1 && geometryAttemptValue <= 20 ? geometryAttemptValue : undefined;
+      const geometryDurationValue = details.geometryReadbackDurationMs ?? details.durationMs;
+      const geometryReadbackDurationMs = typeof geometryDurationValue === "number" && Number.isInteger(geometryDurationValue) && geometryDurationValue >= 0
+        ? Math.min(86_400_000, geometryDurationValue) : undefined;
+      const geometryFindingCountValue = details.geometryFindingCount ?? details.findingCount;
+      const geometryFindingCount = typeof geometryFindingCountValue === "number" && Number.isInteger(geometryFindingCountValue) &&
+        geometryFindingCountValue >= 0 ? Math.min(100, geometryFindingCountValue) : undefined;
+      const activeStage = typeof details.heartbeatStage === "string" && /^[a-z][a-z0-9_.-]{0,48}$/u.test(details.heartbeatStage)
+        ? details.heartbeatStage : undefined;
+      const geometryFindings = Array.isArray(details.geometryFindings)
+        ? details.geometryFindings.slice(0, 12).flatMap((finding) => {
+          const parsed = NativeRenderGeometryFindingSchema.safeParse(finding);
+          return parsed.success ? [parsed.data] : [];
+        }) : undefined;
+      const diagnosticCodes = Array.isArray(details.findingCodes)
+        ? details.findingCodes.filter((code): code is string => typeof code === "string" && /^[a-z0-9_-]{1,80}$/u.test(code)).slice(0, 8)
+        : undefined;
       const progress = {
         type: "design-program-render-progress" as const,
         requestId: request.requestId,
         taskId: request.taskId,
         ...(request.taskGeneration ? { taskGeneration: request.taskGeneration } : {}),
         screenId: screenId!, stage, sequence: progressSequence, eventAtMs,
+        ...(activeStage ? { activeStage } : {}),
         elapsedMs: Math.max(0, eventAtMs - pluginStartedAt),
         uiBuildId: request.uiBuildId ?? "missing", pluginBuildId: FW7_BUILD_ID,
         pageId, ...(progressRootNodeId ? { nativeRootNodeId: progressRootNodeId } : {}),
@@ -345,6 +368,12 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
         ...(progressNodeCount !== undefined ? { nativeNodeCount: progressNodeCount } : {}),
         ...(progressOperationCount ? { operationCount: progressOperationCount } : {}),
         ...(activeReceiptId ? { receiptId: activeReceiptId } : {}),
+        ...(geometryCoverage ? { geometryCoverage } : {}),
+        ...(geometryAttempt ? { geometryAttempt } : {}),
+        ...(geometryReadbackDurationMs !== undefined ? { geometryReadbackDurationMs } : {}),
+        ...(geometryFindingCount !== undefined ? { geometryFindingCount } : {}),
+        ...(geometryFindings?.length ? { geometryFindings } : {}),
+        ...(diagnosticCodes?.length ? { diagnosticCodes } : {}),
       };
       reportRenderAck({ event: "render_progress", progressStage: stage, progressSequence, ...details });
       send(progress);
@@ -479,10 +508,6 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
         receiptValid, ownershipValidated: true, nativeNodeCount: result.registeredRefs,
         adoptionOperationCount: result.operationIds.length, rendererGeometryReadback: "complete",
         taskNativeReadback: "pending" });
-      reportRenderAck({ event: "ack_dispatched", dispatchAtMs: Date.now(), receiptId: activeReceiptId,
-        nativeRootNodeId: root.nodeId, nativeParentNodeId: nativeRoot.parent.id, attached: true,
-        receiptProduced: true, receiptValid: true, ownershipValidated: true, pageId,
-        checkpointState: "awaiting_ui_and_task_checkpoint" });
       awaitingUiAck = true;
       send({
         type: "design-program-render-result",
@@ -509,6 +534,12 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
           ...(result.contextFindings ?? []),
         ] } : {}),
       });
+      reportRenderAck({ event: "ack_dispatched", dispatchAtMs: Date.now(), receiptId: activeReceiptId,
+        nativeRootNodeId: root.nodeId, nativeParentNodeId: nativeRoot.parent.id, attached: true,
+        receiptProduced: true, receiptValid: true, ownershipValidated: true, pageId,
+        checkpointState: "awaiting_ui_and_task_checkpoint" });
+      emitRenderProgress("ack_posted", { receiptId: activeReceiptId, nativeRootNodeId: root.nodeId,
+        nativeParentNodeId: nativeRoot.parent.id, nativeNodeCount: result.registeredRefs });
     } catch (error) {
       const staleScope = error instanceof Error && error.message === "stale_document_scope";
       const assetFailure = error instanceof PinnedBrandAssetResolutionError;

@@ -77,7 +77,7 @@ import {
 } from "../shared/chat-generation";
 import { runUniversalDesignTask, UniversalDesignTaskError, type UniversalDesignDependencies } from "./universal-design-task";
 import type { DesignProgramV1 } from "../shared/design-program";
-import type { ContextResponse, DesignProgramRenderProgress, DesignProgramRenderResponse } from "./design-program-bridge";
+import type { ContextResponse, DesignProgramRenderProgress, DesignProgramRenderResponse, NativeRenderBridgeDiagnostic } from "./design-program-bridge";
 import { CONTEXT_PRECEDENCE, EDIT_CONTEXT_PREFIX, plannerDesignContext, type ContextTicket } from "../shared/design-context";
 import type { UIToPluginMessage } from "../shared/messages";
 
@@ -165,7 +165,8 @@ type Dependencies = {
   assertAuthorized?(): Promise<void>;
   renderProgram?(program: DesignProgramV1, requestId: string, expectedRootNodeId: string | undefined,
     contextTicket: ContextTicket | undefined, taskGeneration: string, signal: AbortSignal,
-    onProgress?: (progress: DesignProgramRenderProgress) => void): Promise<DesignProgramRenderResponse>;
+    onProgress?: (progress: DesignProgramRenderProgress) => void,
+    onDiagnostic?: (diagnostic: NativeRenderBridgeDiagnostic) => void): Promise<DesignProgramRenderResponse>;
   onNativeRenderProgress?(screenId: string, progress: DesignProgramRenderProgress): void;
   readContext?(intent: "create" | "edit", target?: { nodeId: string; pageId: string }): Promise<ContextResponse | undefined>;
   inspectProgram?(

@@ -2414,7 +2414,7 @@ export default function App({ initialView = "home" }: { initialView?: PluginView
             pageId: progress.pageId, attached: true, acknowledged: false });
           setChatActivity(`Native screen ${screenId} is attached on its planned page; waiting for the render acknowledgement.`);
         },
-        renderProgram: async (program, requestId, expectedRootNodeId, contextTicket, taskGeneration, signal, onProgress) => {
+        renderProgram: async (program, requestId, expectedRootNodeId, contextTicket, taskGeneration, signal, onProgress, onDiagnostic) => {
           checkChatSession();
           const response = await renderDesignProgramBridge({
             type: "design-program-render",
@@ -2426,7 +2426,7 @@ export default function App({ initialView = "home" }: { initialView?: PluginView
             expectedRootNodeId,
             contextTicket,
             program,
-          }, { signal, onProgress });
+          }, { signal, onProgress, onDiagnostic });
           checkChatSession();
           if (response.success && response.nativeRootNodeId && response.nativeParentNodeId) {
             const screenId = response.screenId ?? program.screens[0]!.id;

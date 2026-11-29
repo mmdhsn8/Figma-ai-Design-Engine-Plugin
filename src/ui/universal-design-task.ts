@@ -23,7 +23,7 @@ import {
   type UniversalScreenCheckpoint,
 } from "../shared/universal-design";
 import type { AuthorizedChatTurn } from "./companion-client";
-import { NativeRenderBridgeError, type ContextResponse, type DesignProgramRenderProgress, type DesignProgramRenderResponse } from "./design-program-bridge";
+import { NativeRenderBridgeError, type ContextResponse, type DesignProgramRenderProgress, type DesignProgramRenderResponse, type NativeRenderBridgeDiagnostic } from "./design-program-bridge";
 import { CONTEXT_PRECEDENCE, plannerDesignContext, type ContextTicket } from "../shared/design-context";
 import { FW4_GEOMETRY_ENABLED, FW4_GEOMETRY_FEATURE, projectNativeLayoutExpectations } from "../shared/fw4-geometry";
 import { FW5_VISUAL_QA_ENABLED, FW5_VISUAL_REVIEW_MODE } from "../shared/fw5-visual-qa-feature";
@@ -59,7 +59,8 @@ export type UniversalDesignDependencies = {
   assertAuthorized(): Promise<void>;
   renderProgram(program: DesignProgramV1, requestId: string, expectedRootNodeId: string | undefined,
     contextTicket: ContextTicket | undefined, taskGeneration: string, signal: AbortSignal,
-    onProgress?: (progress: DesignProgramRenderProgress) => void): Promise<DesignProgramRenderResponse>;
+    onProgress?: (progress: DesignProgramRenderProgress) => void,
+    onDiagnostic?: (diagnostic: NativeRenderBridgeDiagnostic) => void): Promise<DesignProgramRenderResponse>;
   onNativeRenderProgress?(screenId: string, progress: DesignProgramRenderProgress): void;
   readContext?(): Promise<ContextResponse | undefined>;
   inspectProgram(request: Extract<UIToPluginMessage, { type: "task-native-inspect" }>): Promise<NativeInspection>;
@@ -980,7 +981,7 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
       buildId: UNIVERSAL_DESIGN_TRACE_BUILD_ID,
       ...event,
     };
-    metrics.traceEvents = [...metrics.traceEvents, traceEvent].slice(-128);
+    metrics.traceEvents = [...metrics.traceEvents, traceEvent].slice(-256);
     if (event.providerRequestId && event.event === "request_failed") {
       console.info("[FAD_CHAT_CANCEL] " + JSON.stringify({
         actor: "scheduler", event: "request_failed", atMs: now(), taskId: task.id,
@@ -992,8 +993,65 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
     }
   };
   let activeNativeCheckpoint: { requestId: string; screenId: string; taskGeneration: string } | undefined;
+  const recordNativeBoundary = (screenId: string, boundary: NativeRenderBridgeDiagnostic | DesignProgramRenderProgress,
+    kind: "bridge" | "progress" = "bridge") => {
+    const screen = task.universalScreens?.find((item) => item.screenId === screenId);
+    const isProgress = kind === "progress";
+    const detail = boundary as NativeRenderBridgeDiagnostic & DesignProgramRenderProgress;
+    const nativeBoundary = isProgress ? "plugin_progress" as const : detail.boundary as NonNullable<UniversalDesignTraceEvent["nativeBoundary"]>;
+    const progressOutcome = isProgress && (detail.stage === "request_received" || detail.stage.endsWith("_started") ||
+      detail.stage.endsWith("_dispatching") || detail.stage.endsWith("_failed") || detail.stage.endsWith("_rejected"))
+      ? detail.stage.endsWith("_failed") || detail.stage.endsWith("_rejected") ? "failed" : "started" : "completed";
+    recordTrace({
+      stageId: screenId,
+      stage: nativeBoundary.startsWith("checkpoint_") ? "persistence"
+        : nativeBoundary.startsWith("native_readback_") ? "native_readback" : "native_render",
+      event: "native_boundary",
+      outcome: detail.outcome ?? progressOutcome,
+      nativeBoundary,
+      ...(isProgress ? { nativeStage: detail.stage } : detail.nativeStage ? { nativeStage: detail.nativeStage } : {}),
+      nativeOperationId: detail.operationId ?? activeNativeCheckpoint?.requestId,
+      nativeBatchId: screen?.program?.id,
+      taskGenerationHash: fw7CorrelationHash(activeNativeCheckpoint?.taskGeneration),
+      ...(isProgress ? { eventAtMs: detail.eventAtMs, observedAtMs: Date.now(), elapsedMs: detail.elapsedMs,
+        progressSequence: detail.sequence, uiBuildId: detail.uiBuildId, pluginBuildId: detail.pluginBuildId,
+        nativeRootNodeId: detail.nativeRootNodeId, nativeParentNodeId: detail.nativeParentNodeId,
+        pageId: detail.pageId, receiptId: detail.receiptId, nodeCount: detail.nativeNodeCount,
+        operationCount: detail.operationCount,
+        geometryCoverage: detail.geometryCoverage, geometryAttempt: detail.geometryAttempt,
+        geometryReadbackDurationMs: detail.geometryReadbackDurationMs,
+        geometryFindingCount: detail.geometryFindingCount, geometryFindings: detail.geometryFindings,
+        qaFindingCodes: detail.diagnosticCodes,
+        ...(detail.nativeRootNodeId && detail.nativeParentNodeId && detail.pageId
+          ? { rootAttached: detail.nativeParentNodeId === detail.pageId } : {}) }
+        : { eventAtMs: detail.eventAtMs, observedAtMs: Date.now(), elapsedMs: detail.elapsedMs,
+          uiBuildId: detail.uiBuildId, pluginBuildId: detail.pluginBuildId,
+          nativeRootNodeId: detail.nativeRootNodeId, nativeParentNodeId: detail.nativeParentNodeId,
+          pageId: detail.pageId, receiptId: detail.receiptId, checkpointRevisionHash: detail.checkpointRevisionHash,
+          checkpointBytes: detail.checkpointBytes, progressSequence: detail.progressSequence,
+          nodeCount: detail.nodeCount, qaFindingCodes: detail.qaFindingCodes?.slice(0, 8),
+          lastProgressStage: detail.lastProgressStage, lastProgressSequence: detail.lastProgressSequence,
+          lastProgressAgeMs: detail.lastProgressAgeMs, progressCount: detail.progressCount,
+          lastStageAgeMs: detail.lastStageAgeMs,
+          progressSilenceReported: detail.progressSilenceReported, absoluteBudgetMs: detail.absoluteBudgetMs,
+          rootAttached: detail.rootAttached, ownershipValidated: detail.ownershipValidated,
+          rejectionStage: detail.rejectionStage, expectedNextBoundary: detail.expectedNextBoundary,
+          ...(detail.reasonCode ? { code: detail.reasonCode } : {}) }),
+    });
+  };
   const save = async (snapshot: ChatTask = task) => {
     check();
+    if (activeNativeCheckpoint) {
+      const activeScreen = snapshot.universalScreens?.find((item) => item.screenId === activeNativeCheckpoint?.screenId);
+      recordNativeBoundary(activeNativeCheckpoint.screenId, {
+        boundary: "checkpoint_save_started", outcome: "started", eventAtMs: Date.now(),
+        nativeRootNodeId: activeScreen?.nativeRootNodeId, nativeParentNodeId: activeScreen?.nativeParentNodeId,
+        pageId: activeScreen?.nativePageId, receiptId: activeScreen?.nativeRootNodeId && activeScreen.adoptionOperationIds?.length
+          ? nativeRenderReceiptId({ requestId: activeNativeCheckpoint.requestId, taskId: task.id,
+            screenId: activeNativeCheckpoint.screenId, rootNodeId: activeScreen.nativeRootNodeId,
+            operationIds: activeScreen.adoptionOperationIds }) : undefined,
+      });
+    }
     const parsed = ChatTaskSchema.safeParse(snapshot);
     if (!parsed.success)
       fail("checkpoint_invalid", "The universal route could not save a schema-valid checkpoint; no new native render was dispatched.");
@@ -1040,7 +1098,15 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
     if (task.universalMetrics) {
       task.universalMetrics.persistenceMs += durationMs;
       recordTrace({ stageId: activeNativeCheckpoint?.screenId ?? "task", stage: "persistence", event: "checkpoint_saved", outcome: "completed",
-        nativeOperationId: activeNativeCheckpoint?.requestId, durationMs });
+        nativeOperationId: activeNativeCheckpoint?.requestId, durationMs, eventAtMs: Date.now(),
+        ...(confirmation?.revision?.hash ? { checkpointRevisionHash: confirmation.revision.hash } : {}),
+        ...(confirmation?.revision?.bytes !== undefined ? { checkpointBytes: confirmation.revision.bytes } : {}) });
+      if (activeNativeCheckpoint) recordNativeBoundary(activeNativeCheckpoint.screenId, {
+        boundary: "checkpoint_confirmed", outcome: "completed", eventAtMs: Date.now(), elapsedMs: durationMs,
+        nativeRootNodeId: correlatedScreen?.nativeRootNodeId, nativeParentNodeId: correlatedScreen?.nativeParentNodeId,
+        pageId: correlatedScreen?.nativePageId, rootAttached: Boolean(correlatedScreen?.nativeAttachmentStatus),
+        checkpointRevisionHash: confirmation?.revision?.hash, checkpointBytes: confirmation?.revision?.bytes,
+      });
     }
     console.info("[FAD_NATIVE_RENDER_TIMING] " + JSON.stringify({
       stage: "ui", event: "checkpoint_confirmed", eventAtMs: Date.now(), elapsedMs: durationMs,
@@ -1891,7 +1957,13 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
       try {
         response = await deps.renderProgram(screen.program, renderRequestId, screen.nativeRootNodeId,
           contextTicket, taskGeneration, deps.signal, (progress) => {
+            if (progress.stage !== "heartbeat")
+              recordNativeBoundary(screen.screenId, progress, "progress");
             deps.onNativeRenderProgress?.(screen.screenId, progress);
+          }, (diagnostic) => {
+            recordNativeBoundary(screen.screenId, diagnostic);
+            if (diagnostic.late && diagnostic.boundary !== "ui_late_progress" && !deps.signal.aborted)
+              void save().catch(() => undefined);
           });
       } catch (error) {
         const durationMs = Math.max(0, Math.round(monotonicNow() - renderStarted));
@@ -2011,6 +2083,12 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
             screenId: screen.screenId, rootNodeId: screen.nativeRootNodeId, operationIds: screen.adoptionOperationIds })
         : undefined;
       const readbackStartedAt = monotonicNow();
+      recordNativeBoundary(screen.screenId, {
+        boundary: "native_readback_started", outcome: "started", eventAtMs: Date.now(),
+        operationId: inspectRequestId, nativeRootNodeId: screen.nativeRootNodeId,
+        nativeParentNodeId: screen.nativeParentNodeId, pageId: screen.nativePageId ?? screen.nativeParentNodeId,
+        receiptId: renderReceiptId,
+      });
       console.info("[FAD_NATIVE_RENDER_TIMING] " + JSON.stringify({ stage: "ui", event: "native_readback_dispatched",
         eventAtMs: Date.now(), taskId: task.id, taskGeneration, taskGenerationHash: fw7CorrelationHash(taskGeneration),
         requestId: inspectRequestId, requestIdHash: fw7CorrelationHash(inspectRequestId),
@@ -2040,6 +2118,12 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
         screen.errorCode = safeErrorCode(error);
         task.universalMetrics!.readbackRoundTripMs += durationMs;
         recordTrace({ stageId: screen.screenId, stage: "native_readback", event: "request_failed", outcome: "failed", nativeOperationId: inspectRequestId, nativeBatchId: screen.nativeBatchId, durationMs, code: safeErrorCode(error), qaCoverage: "incomplete" });
+        recordNativeBoundary(screen.screenId, {
+          boundary: "native_readback_failed", outcome: "failed", eventAtMs: Date.now(), elapsedMs: durationMs,
+          operationId: inspectRequestId, nativeRootNodeId: screen.nativeRootNodeId,
+          nativeParentNodeId: screen.nativeParentNodeId, pageId: screen.nativePageId ?? screen.nativeParentNodeId,
+          receiptId: renderReceiptId, rejectionStage: "native_readback_transport", reasonCode: safeErrorCode(error),
+        });
         console.info("[FAD_NATIVE_RENDER_TIMING] " + JSON.stringify({ stage: "ui", event: "native_readback_failed",
           eventAtMs: Date.now(), elapsedMs: durationMs, taskId: task.id, taskGeneration,
           taskGenerationHash: fw7CorrelationHash(taskGeneration), requestId: inspectRequestId,
@@ -2063,6 +2147,17 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
       check();
       task.universalMetrics!.readbackRoundTripMs += readbackDurationMs;
       const readbackFindingCodes = inspection.geometry?.findings.map(({ code }) => code).slice(0, 8) ?? [];
+      recordNativeBoundary(screen.screenId, {
+        boundary: "native_readback_received",
+        outcome: inspection.geometry?.coverage === "complete" ? "completed" : "failed",
+        eventAtMs: Date.now(), elapsedMs: readbackDurationMs, operationId: inspectRequestId,
+        nativeRootNodeId: screen.nativeRootNodeId,
+        nativeParentNodeId: inspection.nodes?.find(({ ref }) => ref === screen.rootRef)?.parentId ?? screen.nativeParentNodeId,
+        pageId: inspection.nativePageId, receiptId: inspection.geometry?.receipt ?? renderReceiptId,
+        nodeCount: inspection.geometry?.measuredNodes, qaFindingCodes: readbackFindingCodes,
+        rejectionStage: inspection.geometry?.coverage === "complete" ? undefined : "geometry_coverage",
+        reasonCode: inspection.geometry?.coverage === "complete" ? undefined : "native_geometry_incomplete",
+      });
       recordTrace({ stageId: screen.screenId, stage: "native_readback", event: "readback_completed", outcome: inspection.geometry?.coverage === "complete" ? "completed" : "failed", nativeOperationId: inspectRequestId, nativeBatchId: screen.nativeBatchId, durationMs: readbackDurationMs, nodeCount: inspection.geometry?.measuredNodes, qaFindingCodes: readbackFindingCodes, qaCoverage: inspection.geometry?.coverage === "complete" ? "complete" : "incomplete",
         ...(inspection.geometry?.readAttempts ? { attempt: inspection.geometry.readAttempts } : {}),
         ...(expectedLayout ? { code: FW4_GEOMETRY_FEATURE } : {}) });
@@ -2095,6 +2190,14 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
           stage.verified = false;
         }
         screen.errorCode = safeErrorCode(error).replace(/[^a-z0-9_]/giu, "_").toLocaleLowerCase().slice(0, 80);
+        recordNativeBoundary(screen.screenId, {
+          boundary: "native_readback_failed", outcome: "failed", eventAtMs: Date.now(), elapsedMs: readbackDurationMs,
+          operationId: inspectRequestId, nativeRootNodeId: screen.nativeRootNodeId,
+          nativeParentNodeId: screen.nativeParentNodeId, pageId: inspection.nativePageId,
+          receiptId: inspection.geometry?.receipt ?? renderReceiptId, nodeCount: inspection.geometry?.measuredNodes,
+          qaFindingCodes: readbackFindingCodes, rejectionStage: "native_readback_validation",
+          reasonCode: screen.errorCode,
+        });
         if (FW5_VISUAL_QA_ENABLED && inspection.nativePageId && screen.nativeRootNodeId && screen.fingerprint) {
           const findingCodes = [...new Set([
             ...readbackFindingCodes,
@@ -2118,6 +2221,13 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
         await save();
         throw error;
       }
+      recordNativeBoundary(screen.screenId, {
+        boundary: "native_readback_validated", outcome: "completed", eventAtMs: Date.now(),
+        elapsedMs: readbackDurationMs, operationId: inspectRequestId, nativeRootNodeId: screen.nativeRootNodeId,
+        nativeParentNodeId: screen.nativeParentNodeId, pageId: inspection.nativePageId,
+        receiptId: inspection.geometry?.receipt ?? renderReceiptId, nodeCount: verified.nodeCount,
+        qaFindingCodes: readbackFindingCodes,
+      });
       fw7Telemetry.record({ runId: task.id, taskId: task.id, screenId: screen.screenId, requestIdHash: fw7CorrelationHash(inspectRequestId), rootNodeHash: fw7CorrelationHash(screen.nativeRootNodeId), boundary: "task-owner", kind: "native_readback_result", stage: "native_readback", operation: "task-native-inspect", result: "confirmed", durationMs: readbackDurationMs, observedCount: verified.nodeCount });
       if (screens.some((other) => other !== screen && other.rootRef === screen.rootRef))
         fail("native_root_conflict", "Two planned screens resolve to the same task-owned native root.");
