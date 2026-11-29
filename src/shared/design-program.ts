@@ -106,7 +106,10 @@ const viewportSchema = z.discriminatedUnion("preset", [
 ]);
 const referenceSchema = z.object({ kind: z.enum(["component", "variable", "style"]), ref: z.string().trim().min(1).max(200), verified: z.boolean(), authorized: z.boolean() }).strict();
 
-const DesignProgramScreenV1Schema = z.object({ id: idSchema, title: z.string().trim().min(1).max(100), purpose: z.string().trim().min(1).max(300), order: z.number().int().min(0).max(1_000), viewport: viewportSchema, scroll: z.enum(["none", "vertical", "horizontal"]).default("none"), dependsOn: z.array(idSchema).max(10).default([]), compositionV1: ScreenCompositionV1Schema.optional(), root: DesignProgramNodeSchema }).strict();
+export const DesignProgramScreenV1Schema = z.object({ id: idSchema, title: z.string().trim().min(1).max(100), purpose: z.string().trim().min(1).max(300), order: z.number().int().min(0).max(1_000), viewport: viewportSchema, scroll: z.enum(["none", "vertical", "horizontal"]).default("none"), dependsOn: z.array(idSchema).max(10).default([]), compositionV1: ScreenCompositionV1Schema.optional(), root: DesignProgramNodeSchema }).strict();
+export const UniversalDesignProgramScreenV1Schema = DesignProgramScreenV1Schema.extend({
+  compositionV1: ScreenCompositionV1Schema,
+});
 
 export const DesignProgramV1Schema = z.object({
   programVersion: z.literal(DESIGN_PROGRAM_VERSION),
@@ -129,7 +132,13 @@ export type DesignProgramV1 = z.infer<typeof DesignProgramV1Schema>;
 
 export const UniversalDesignProgramV1Schema = DesignProgramV1Schema.extend({
   visualLanguageV1: ProjectVisualLanguageV1Schema,
-  screens: z.array(DesignProgramScreenV1Schema.extend({ compositionV1: ScreenCompositionV1Schema })).min(1).max(DESIGN_PROGRAM_LIMITS.screens),
+  screens: z.array(UniversalDesignProgramScreenV1Schema).min(1).max(DESIGN_PROGRAM_LIMITS.screens),
+});
+
+/** Model compose/repair return one screen per checkpointed task stage. */
+export const UniversalSingleScreenDesignProgramV1Schema = DesignProgramV1Schema.extend({
+  visualLanguageV1: ProjectVisualLanguageV1Schema,
+  screens: z.tuple([UniversalDesignProgramScreenV1Schema]),
 });
 
 export type DesignProgramFinding = { code: string; path: string; message: string; severity: "error" | "warning" };

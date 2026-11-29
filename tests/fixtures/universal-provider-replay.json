@@ -1,0 +1,18 @@
+{
+  "fixtureVersion": 1,
+  "source": "synthetic_offline_reproduction",
+  "capturedFromRealProvider": false,
+  "preFixContractVersion": "universal-model/v1",
+  "phase": "UNIVERSAL_COMPOSING",
+  "expectedTool": "compose_design_program",
+  "responseShape": {
+    "actualTool": "compose_design_program",
+    "screenId": "screen-01",
+    "programScreenCount": 2,
+    "programScreenIds": ["screen-01", "screen-02"]
+  },
+  "expectedValidation": {
+    "errorCode": "too_big",
+    "fieldPath": "arguments.program.screens"
+  }
+}

@@ -4,6 +4,12 @@ import {
   chatFunctionToolsForState,
   ChatFunctionCallValidationError,
   ChatInputItemSchema,
+  UNIVERSAL_COMPOSE_RESPONSE_CONTRACT,
+  UNIVERSAL_CLASSIFY_RESPONSE_CONTRACT,
+  UNIVERSAL_MODEL_CONTRACTS,
+  UNIVERSAL_MODEL_CONTRACT_VERSION,
+  UNIVERSAL_PLAN_RESPONSE_CONTRACT,
+  UNIVERSAL_REPAIR_RESPONSE_CONTRACT,
   parseResponsesFunctionCalls,
   trimChatInputHistory,
   type ChatInputItem,
@@ -50,6 +56,42 @@ describe("allowlisted chat functions", () => {
     expect(chatFunctionToolsForState("EXECUTING_STAGE").map(({ name }) => name)).toContain(
       "complete_canvas_stage",
     );
+  });
+
+  it("keeps every Universal lifecycle prompt aligned with its authoritative tool schema", () => {
+    expect(chatFunctionToolsForState("UNIVERSAL_CLASSIFY").map(({ name }) => name)).toEqual(["classify_canvas_intent"]);
+    expect(chatFunctionToolsForState("UNIVERSAL_PLANNING").map(({ name }) => name)).toEqual(["plan_universal_project"]);
+    expect(chatFunctionToolsForState("UNIVERSAL_COMPOSING").map(({ name }) => name)).toEqual(["compose_design_program"]);
+    expect(chatFunctionToolsForState("UNIVERSAL_REPAIR").map(({ name }) => name)).toEqual(["repair_design_program"]);
+    const byName = (name: string) => CHAT_FUNCTION_TOOLS.find((tool) => tool.name === name)!;
+    const plan = byName("plan_universal_project");
+    const planProperties = plan.parameters.properties as Record<string, unknown>;
+    expect(plan.description).toContain(UNIVERSAL_PLAN_RESPONSE_CONTRACT);
+    expect(plan.parameters.required).toContain("visualLanguageV1");
+    expect(planProperties).not.toHaveProperty("version");
+    expect(planProperties).not.toHaveProperty("taskId");
+    expect(planProperties).not.toHaveProperty("projectId");
+    expect(UNIVERSAL_MODEL_CONTRACTS.version).toBe(UNIVERSAL_MODEL_CONTRACT_VERSION);
+    expect(byName("classify_canvas_intent").description).toContain(UNIVERSAL_CLASSIFY_RESPONSE_CONTRACT);
+    expect(UNIVERSAL_MODEL_CONTRACTS.classification.toolName).toBe("classify_canvas_intent");
+    expect(UNIVERSAL_MODEL_CONTRACTS.planning.toolName).toBe("plan_universal_project");
+    for (const [name, contract] of [
+      ["compose_design_program", UNIVERSAL_COMPOSE_RESPONSE_CONTRACT],
+      ["repair_design_program", UNIVERSAL_REPAIR_RESPONSE_CONTRACT],
+    ] as const) {
+      const tool = byName(name);
+      expect(tool.description).toContain(contract);
+      expect(tool.parameters.required).toEqual(["screenId", "program"]);
+      expect(tool.parameters.properties).not.toHaveProperty("findings");
+      const program = (tool.parameters.properties as Record<string, { properties: { screens: unknown } }>).program;
+      expect(program.properties.screens).toMatchObject({
+        type: "array",
+        minItems: 1,
+        maxItems: 1,
+        additionalItems: false,
+      });
+      expect((program.properties.screens as { items: unknown[] }).items).toHaveLength(1);
+    }
   });
 
   it("exposes bounded native actions and validates model arguments into tool actions", () => {

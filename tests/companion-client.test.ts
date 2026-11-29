@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { MAX_SECTION_BYTES } from "../src/shared/generation-limits";
+import { captureUniversalProviderEvidence, UNIVERSAL_MODEL_CONTRACT_VERSION } from "../src/shared/chat-tools";
 import {
   CompanionClientError,
   type CompanionStatus,
@@ -1054,6 +1055,79 @@ describe("Figma UI companion client", () => {
         fetcher,
       ),
     ).resolves.toEqual({ kind: "tool_validation", issues });
+  });
+
+  it("accepts versioned sanitized Universal provider evidence across the Companion-to-UI SSE boundary", async () => {
+    const requestId = "universal-evidence-call";
+    const issues = [{
+      toolName: "compose_design_program",
+      stage: "arguments_schema" as const,
+      errorCode: "too_big",
+      fieldPaths: ["arguments.program.screens"],
+    }];
+    const providerEvidence = captureUniversalProviderEvidence("UNIVERSAL_COMPOSING", [{
+      type: "function_call",
+      call_id: "private-call-id-should-not-be-captured",
+      name: "compose_design_program",
+      arguments: JSON.stringify({
+        screenId: "screen-01",
+        program: { screens: [{ id: "screen-01", title: "Private title" }, { id: "screen-02", title: "Private title 2" }] },
+      }),
+    }], issues)!;
+    expect(providerEvidence).toMatchObject({
+      contractVersion: UNIVERSAL_MODEL_CONTRACT_VERSION,
+      phase: "UNIVERSAL_COMPOSING",
+      expectedTool: "compose_design_program",
+      actualTools: ["compose_design_program"],
+      observedCalls: [{ programScreenCount: 2, screenIds: ["screen-01", "screen-02"] }],
+    });
+    expect(JSON.stringify(providerEvidence)).not.toContain("Private title");
+    expect(JSON.stringify(providerEvidence)).not.toContain("private-call-id");
+    const fetcher = vi.fn<typeof fetch>(
+      async () => new Response(`event: tool_validation\ndata: ${JSON.stringify({ requestId, issues, providerEvidence })}\n\n`, {
+        headers: { "Content-Type": "text/event-stream", "X-FAD-Request-Id": requestId, "X-FAD-Model": "account-model" },
+      }),
+    );
+    await expect(streamAuthorizedChat(
+      "session-bearer", requestId, "account-model", [{ role: "user", content: "create 2 random screen" }],
+      "UNIVERSAL_COMPOSING", fetcher,
+    )).resolves.toEqual({ kind: "tool_validation", issues, providerEvidence });
+  });
+
+  it("accepts structural provider evidence for a successful Universal tool call", async () => {
+    const requestId = "universal-success-evidence";
+    const functionCall = {
+      type: "function_call" as const,
+      call_id: "classify_call_0001",
+      name: "classify_canvas_intent" as const,
+      arguments: JSON.stringify({ intent: "create" }),
+    };
+    const calls = [{
+      callId: functionCall.call_id,
+      name: functionCall.name,
+      action: { tool: "classify_canvas_intent", intent: "create" },
+      functionCall,
+    }];
+    const providerEvidence = captureUniversalProviderEvidence("UNIVERSAL_CLASSIFY", [functionCall], [])!;
+    expect(providerEvidence).toMatchObject({
+      contractVersion: UNIVERSAL_MODEL_CONTRACT_VERSION,
+      phase: "UNIVERSAL_CLASSIFY",
+      expectedTool: "classify_canvas_intent",
+      actualTools: ["classify_canvas_intent"],
+      issues: [],
+    });
+    const fetcher = vi.fn<typeof fetch>(async () => new Response(`event: tool_calls\ndata: ${JSON.stringify({
+      requestId,
+      calls,
+      functionCallItems: [functionCall],
+      providerEvidence,
+    })}\n\n`, {
+      headers: { "Content-Type": "text/event-stream", "X-FAD-Request-Id": requestId, "X-FAD-Model": "account-model" },
+    }));
+    await expect(streamAuthorizedChat(
+      "session-bearer", requestId, "account-model", [{ role: "user", content: "Create a screen" }],
+      "UNIVERSAL_CLASSIFY", fetcher,
+    )).resolves.toMatchObject({ kind: "tool_calls", providerEvidence });
   });
 
   it("rejects a streamed function call whose continuation identity does not match", async () => {

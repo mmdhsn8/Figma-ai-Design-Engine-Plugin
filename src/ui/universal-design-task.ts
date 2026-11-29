@@ -1,7 +1,7 @@
 import { DesignProgramV1Schema, designProgramNativeRootRef, normalizeDesignProgramLayout, parseDesignProgram, type DesignProgramV1 } from "../shared/design-program";
 import { compileDesignProgram } from "../shared/design-program-adapter";
 import { auditDesignProgramContrast, normalizeDesignProgramContrast } from "../shared/design-program-quality";
-import { ChatFunctionCallSchema, MAX_CHAT_PROVIDER_INPUT_BYTES, UNIVERSAL_CONTEXT_PREFIX, missingStructuredChatCall, type ChatFunctionCall, type ChatLifecycleState, type ChatInputItem } from "../shared/chat-tools";
+import { ChatFunctionCallSchema, PersistedChatFunctionCallSchema, MAX_CHAT_PROVIDER_INPUT_BYTES, UNIVERSAL_CONTEXT_PREFIX, UNIVERSAL_COMPOSE_RESPONSE_CONTRACT, UNIVERSAL_MODEL_CONTRACT_VERSION, UNIVERSAL_PLAN_RESPONSE_CONTRACT, UNIVERSAL_REPAIR_RESPONSE_CONTRACT, missingStructuredChatCall, type ChatFunctionCall, type ChatLifecycleState, type ChatInputItem } from "../shared/chat-tools";
 import { isClearCreateRequest, isExplicitCanvasRequest, parseChatGenerationIntent, requestedDesignContext } from "../shared/chat-generation";
 import { resolveBrandKitTokens } from "../shared/brand-kit";
 import { CHAT_TASK_MAX_BYTES, CHAT_TASK_MAX_VALIDATION_CORRECTIONS, ChatTaskSchema, type ChatTask } from "../shared/chat-task";
@@ -251,6 +251,11 @@ function finalizePlan(plan: ProjectPlanV1, task: ChatTask): { plan: ProjectPlanV
   return { plan: pinnedPlan, fingerprint: projectPlanFingerprint(pinnedPlan) };
 }
 
+function phaseContractFor(purpose: "plan" | "compose" | "repair") {
+  return purpose === "plan" ? UNIVERSAL_PLAN_RESPONSE_CONTRACT
+    : purpose === "compose" ? UNIVERSAL_COMPOSE_RESPONSE_CONTRACT : UNIVERSAL_REPAIR_RESPONSE_CONTRACT;
+}
+
 function requestInput(task: ChatTask, purpose: "plan" | "compose" | "repair", screen?: UniversalScreenCheckpoint, validationFeedback?: string, local?: ReturnType<typeof plannerDesignContext>): ChatInputItem[] {
   const plan = task.projectPlan;
   const screenPlan = screen && plan?.screens.find(({ screenId }) => screenId === screen.screenId);
@@ -269,12 +274,13 @@ function requestInput(task: ChatTask, purpose: "plan" | "compose" | "repair", sc
           repairAttempt: screen!.repairAttempts,
         };
   const routeInstruction = purpose === "plan"
-    ? "Return only one plan_universal_project tool call. Respect the exact count/device/language constraints in this context. Choose useful distinct screens if the brief did not provide a count. Declare a screen dependency only when the saved content of that screen is required to author another; navigation alone is not a generation dependency. Do not guess private document data."
+    ? `${UNIVERSAL_PLAN_RESPONSE_CONTRACT} Respect the exact count/device/language constraints in this context. Choose useful distinct screens if the brief did not provide a count. Declare a screen dependency only when the saved content of that screen is required to author another; navigation alone is not a generation dependency. Do not guess private document data.`
     : purpose === "compose"
-      ? `Return only one compose_design_program call for currentScreen. Reuse visualLanguageV1 and choose an archetype that makes the screen's main task and entry/exit states clear. Map each planned region to an editable container; use real domain labels, illustrative example values where allowed, and an identifiable primary control when the plan calls for action. Use the shared navigation language across screens and keep sparse states sparse. For RTL, group controls in reading order and write UI copy in the requested language. Use semantic textRole values for typography, the stable variation seed ${compositionVariationSeed(task.id, screen!.screenId)}, and only pinned Brand Kit assets. Prefer useful editable content to large decorative placeholders. Do not force card grids, pad the tree, or add other screens. Text sizing contract: every text node uses HUG height. Use HUG/HUG for content-sized, no-wrap labels; use FIXED/HUG for bounded wrapping copy; use FILL/HUG only under a bounded Auto Layout parent. Never give text FILL height or fixed height. Keep min/max inside parent bounds and preserve all text. For every FIXED parent axis, budget direct-child minima + (child count - 1) × gap + axis padding; include wrapped-row height. A vertical-scroll screen uses a clipped viewport around a content body that can grow.`
-      : "Return only one repair_design_program tool call. Modify only the supplied invalid fields/findings in this saved one-screen program and preserve all other valid content.";
+      ? `${UNIVERSAL_COMPOSE_RESPONSE_CONTRACT} Reuse visualLanguageV1 and choose an archetype that makes the screen's main task and entry/exit states clear. Map each planned region to an editable container; use real domain labels, illustrative example values where allowed, and an identifiable primary control when the plan calls for action. Use the shared navigation language across screens and keep sparse states sparse. For RTL, group controls in reading order and write UI copy in the requested language. Use semantic textRole values for typography, the stable variation seed ${compositionVariationSeed(task.id, screen!.screenId)}, and only pinned Brand Kit assets. Prefer useful editable content to large decorative placeholders. Do not force card grids, pad the tree, or add other screens. Text sizing contract: every text node uses HUG height. Use HUG/HUG for content-sized, no-wrap labels; use FIXED/HUG for bounded wrapping copy; use FILL/HUG only under a bounded Auto Layout parent. Never give text FILL height or fixed height. Keep min/max inside parent bounds and preserve all text. For every FIXED parent axis, budget direct-child minima + (child count - 1) × gap + axis padding; include wrapped-row height. A vertical-scroll screen uses a clipped viewport around a content body that can grow.`
+      : `${UNIVERSAL_REPAIR_RESPONSE_CONTRACT} Modify only the supplied invalid fields and preserve all other valid content.`;
   const payload = {
-    contract: purpose === "plan" ? "ProjectPlanDraftV1" : "DesignProgramV1",
+    contractVersion: UNIVERSAL_MODEL_CONTRACT_VERSION,
+    contract: purpose === "plan" ? "ProjectPlanDraftV1+ProjectVisualLanguageV1" : "UniversalSingleScreenDesignProgramV1",
     requestId: task.id,
     context,
     pinned: pinnedContext(task),
@@ -1200,10 +1206,22 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
         validationCodes: turn.kind === "tool_validation" ? turn.issues.slice(0, 8).map(({ errorCode }) => errorCode) : [],
         durationMs,
         inputBytes,
+        ...((turn.kind === "tool_calls" || turn.kind === "tool_validation") && turn.providerEvidence
+          ? { providerEvidence: turn.providerEvidence }
+          : {}),
         ...(turn.timing ? { timing: turn.timing } : {}),
       });
       if (task.modelRoundTrace.length > 100) task.modelRoundTrace = task.modelRoundTrace.slice(-100);
       if (turn.kind === "tool_validation") {
+        const evidence = turn.providerEvidence;
+        const unsupportedStructure = turn.issues.some(({ errorCode }) =>
+          ["unsupported_wrapper", "unknown_tool", "tool_not_available_for_state", "unexpected_tool_count"].includes(errorCode),
+        );
+        const actualTools = evidence?.actualTools ?? [];
+        if (evidence && (evidence.expectedTool !== expectedTool || actualTools.some((name) => name !== expectedTool)))
+          fail("provider_tool_contract_invalid", `The provider response does not match ${expectedTool} under ${UNIVERSAL_MODEL_CONTRACT_VERSION}; no schema retry was sent.`);
+        if (unsupportedStructure)
+          fail("provider_response_unsupported", `The provider returned an unsupported Universal response structure for ${expectedTool}; no schema retry was sent.`);
         if (task.validationCorrections >= CHAT_TASK_MAX_VALIDATION_CORRECTIONS)
           fail("model_schema_repair_exhausted", "The model did not return a valid bounded structured response after two corrections.");
         task.validationCorrections++;
@@ -1212,8 +1230,15 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
           if (screen.schemaCorrections > 2)
             fail("model_schema_repair_exhausted", "The screen program remained invalid after its bounded schema corrections.");
         }
-        const codes = [...new Set(turn.issues.slice(0, 8).map(({ errorCode, toolName }) => `${toolName ?? expectedTool}:${errorCode}`))];
-        task.validationFeedback = `The previous structured response failed boundary validation (${codes.join(", ")}). Return one corrected call to ${expectedTool} using the exact documented schema; do not add extra tools or screens.`;
+        const codes = [...new Set(turn.issues.slice(0, 8).map(({ errorCode, toolName, fieldPaths }) => `${toolName ?? expectedTool}:${errorCode}@${fieldPaths.slice(0, 2).join("|")}`))];
+        const screenCount = evidence?.observedCalls.find(({ tool }) => tool === expectedTool)?.programScreenCount;
+        const oneScreenCorrection = purpose !== "plan" && turn.issues.some(({ fieldPaths }) => fieldPaths.some((path) => path.endsWith("program.screens")))
+          ? ` The previous response had ${screenCount ?? "an invalid number of"} program.screens item(s); this request requires exactly one item with id ${screen?.screenId ?? "the current screen ID"}.`
+          : "";
+        const feedback = `${phaseContractFor(purpose)} Boundary issue: ${codes.join(", ")}.${oneScreenCorrection} Return one corrected call using the active ${UNIVERSAL_MODEL_CONTRACT_VERSION} schema.`.slice(0, 1_200);
+        if (task.validationFeedback === feedback)
+          fail("schema_correction_repeated", `The same ${expectedTool} contract failure repeated after one evidence-based correction; no further request was sent.`);
+        task.validationFeedback = feedback;
         task.pending = [];
         task.recent = [];
         await save();
@@ -1334,7 +1359,7 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
           stage.roundBreakdown.planning++;
         }
         const tools = turn.kind === "tool_calls" ? turn.calls.map(({ name }) => name) : [];
-        task.modelRoundTrace.push({ round: task.rounds, lifecycle, outcome: turn.kind, tools, validationCodes: turn.kind === "tool_validation" ? turn.issues.slice(0, 8).map(({ errorCode }) => errorCode) : [], durationMs, inputBytes: reserved.inputBytes, ...(turn.timing ? { timing: turn.timing } : {}) });
+        task.modelRoundTrace.push({ round: task.rounds, lifecycle, outcome: turn.kind, tools, validationCodes: turn.kind === "tool_validation" ? turn.issues.slice(0, 8).map(({ errorCode }) => errorCode) : [], durationMs, inputBytes: reserved.inputBytes, ...((turn.kind === "tool_calls" || turn.kind === "tool_validation") && turn.providerEvidence ? { providerEvidence: turn.providerEvidence } : {}), ...(turn.timing ? { timing: turn.timing } : {}) });
         if (task.modelRoundTrace.length > 100) task.modelRoundTrace = task.modelRoundTrace.slice(-100);
         recordTrace({
           stageId: screen.screenId,
@@ -1351,6 +1376,15 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
           ...(turn.timing?.upstreamFirstDeltaMs !== undefined ? { firstDeltaMs: turn.timing.upstreamFirstDeltaMs } : {}),
         });
         if (turn.kind === "tool_validation") {
+          const evidence = turn.providerEvidence;
+          const unsupportedStructure = turn.issues.some(({ errorCode }) =>
+            ["unsupported_wrapper", "unknown_tool", "tool_not_available_for_state", "unexpected_tool_count"].includes(errorCode),
+          );
+          const actualTools = evidence?.actualTools ?? [];
+          if (evidence && (evidence.expectedTool !== expectedTool || actualTools.some((name) => name !== expectedTool)))
+            fail("provider_tool_contract_invalid", `The provider response does not match ${expectedTool} under ${UNIVERSAL_MODEL_CONTRACT_VERSION}; no schema retry was sent.`);
+          if (unsupportedStructure)
+            fail("provider_response_unsupported", `The provider returned an unsupported Universal response structure for ${expectedTool}; no schema retry was sent.`);
           const paths = [...new Set(turn.issues.flatMap(({ fieldPaths }) => fieldPaths))];
           const fields = paths.slice(0, 3).map((path) => path.replace(/^arguments\./u, "").slice(0, 96)).join(", ");
           const nodeDimensions = paths.some((path) => /\.root\.(?:children\.\d+\.)*(?:width|height)(?:\.|$)/u.test(path));
@@ -1359,9 +1393,19 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
             : "";
           if (task.validationCorrections >= CHAT_TASK_MAX_VALIDATION_CORRECTIONS || screen.schemaCorrections >= 2)
             fail("model_schema_repair_exhausted", `The structured ${purpose} response for ${screen.screenId} remained invalid after its bounded correction budget.${fields ? ` Rejected fields: ${fields}.` : ""}`);
+          const screenCount = evidence?.observedCalls.find(({ tool }) => tool === expectedTool)?.programScreenCount;
+          const oneScreenCorrection = purpose === "compose" && paths.some((path) => path.endsWith("program.screens"))
+            ? ` The previous response had ${screenCount ?? "an invalid number of"} program.screens item(s); return exactly one screen whose id is ${screen.screenId}. Do not include sibling screens.`
+            : "";
           task.validationCorrections++;
           screen.schemaCorrections++;
-          screen.schemaFeedback = `Correct the rejected fields${fields ? ` (${fields})` : ""} in ${expectedTool} for ${screen.screenId}.${dimensionHint}`;
+          const responseShapeHint = purpose === "repair"
+            ? " Return exactly screenId and program; findings and diagnostics are controller-owned and must not be returned."
+            : " Return only fields permitted by the active versioned tool schema.";
+          const feedback = `${phaseContractFor(purpose)} Boundary issue: ${fields || "arguments"}.${oneScreenCorrection}${dimensionHint}${responseShapeHint}`.slice(0, 500);
+          if (screen.schemaFeedback === feedback)
+            fail("schema_correction_repeated", `The same ${expectedTool} contract failure repeated after one evidence-based correction; no further request was sent.`);
+          screen.schemaFeedback = feedback;
           screen.status = purpose === "compose" ? "pending" : "repair_pending";
           delete screen.activeRequestId;
           await save();
@@ -1644,7 +1688,7 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
       screen.activeRequestId = phase5PendingCall.callId;
       recordTrace({ stageId: screen.screenId, stage: purpose, event: "recovered", outcome: "recovered", providerRequestId: phase5PendingCall.callId, attempt: Math.max(1, purpose === "compose" ? screen.composeAttempts : screen.repairDispatches), code: "phase5_pending_response_reused" });
       await save();
-      return ChatFunctionCallSchema.parse(phase5PendingCall);
+      return PersistedChatFunctionCallSchema.parse(phase5PendingCall);
     }
     return requestScreenCall(screen, purpose, signal, queueWaitMs);
   };
@@ -1715,9 +1759,14 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
       if (call.action.tool !== "repair_design_program" || call.action.screenId !== screen.screenId)
         fail("repair_scope_mismatch", `The repair response changed the stable screen scope for ${screen.screenId}.`);
       const repairAction = call.action;
-      const supplied = new Set(screen.findings.map(({ code, path }) => `${code}:${path}`));
-      if (repairAction.findings.some(({ code, path }) => !supplied.has(`${code}:${path}`)))
-        fail("repair_scope_mismatch", "The repair referenced findings outside the locally measured preflight report.");
+      if ("findings" in repairAction) {
+        // Compatibility for a pending repair response saved by the old schema.
+        // Its echoed diagnostics are discarded only after exact scope validation;
+        // live Companion responses use the strict schema with no findings field.
+        const supplied = new Set(screen.findings.map(({ code, path, message }) => JSON.stringify([code, path, message])));
+        if (repairAction.findings.some(({ code, path, message }) => !supplied.has(JSON.stringify([code, path, message]))))
+          fail("repair_scope_mismatch", "A saved legacy repair response contains diagnostics outside the locally measured preflight report.");
+      }
       if (JSON.stringify(repairAction.program) === JSON.stringify(screen.program))
         fail("program_repair_no_progress", `The bounded repair returned an unchanged program for ${screen.screenId}; further repair was stopped.`);
       const { normalized, normalizeMs, findings, fingerprint, warnings, preflightMs } =

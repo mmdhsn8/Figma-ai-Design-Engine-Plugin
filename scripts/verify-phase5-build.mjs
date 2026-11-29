@@ -11,11 +11,12 @@ const rootPath = fileURLToPath(root);
 const buildId = computeBuildIdentity(rootPath);
 process.env.FW7_BUILD_ID = buildId;
 process.env.FW7_DIAGNOSTICS = "fw7-diagnostics-v1";
-const [{ createCompanionServer, readCompletedResponse }, { createDraftStore }, { createDesignPlan, normalizeGeneratedDesignResponse }, { fw7Telemetry }] = await Promise.all([
+const [{ createCompanionServer, readCompletedResponse }, { createDraftStore }, { createDesignPlan, normalizeGeneratedDesignResponse }, { fw7Telemetry }, { CHAT_FUNCTION_TOOLS, UNIVERSAL_MODEL_CONTRACT_VERSION, UNIVERSAL_REPAIR_RESPONSE_CONTRACT, UNIVERSAL_COMPOSE_RESPONSE_CONTRACT, parseUniversalProviderResponse }] = await Promise.all([
   import("../dist-companion/companion/server.js"),
   import("../dist-companion/companion/draft-store.js"),
   import("../dist-companion/shared/design-generation.js"),
   import("../dist-companion/companion/fw7-runtime.js"),
+  import("../dist-companion/shared/chat-tools.js"),
 ]);
 verifyBuildIdentityRegression();
 const providerResponse = (events) => new globalThis.Response(
@@ -195,6 +196,39 @@ assert.ok(
   "Companion is missing bounded stage planning.",
 );
 assert.ok(companionServer.includes('"/v1/chat"'), "Compiled companion is missing the chat route.");
+const compiledRepairTool = CHAT_FUNCTION_TOOLS.find(({ name }) => name === "repair_design_program");
+assert.deepEqual(compiledRepairTool?.parameters.required, ["screenId", "program"]);
+assert.equal(Object.hasOwn(compiledRepairTool?.parameters.properties ?? {}, "findings"), false);
+assert.match(compiledRepairTool?.description ?? "", /Do not return a findings property/u);
+assert.match(UNIVERSAL_REPAIR_RESPONSE_CONTRACT, /only screenId and the complete corrected UniversalDesignProgramV1 program/u);
+assert.ok(uiHtml.includes("Do not return a findings property"), "Compiled UI is missing the strict Universal repair response contract.");
+const compiledComposeTool = CHAT_FUNCTION_TOOLS.find(({ name }) => name === "compose_design_program");
+const composeScreensSchema = compiledComposeTool?.parameters.properties.program?.properties?.screens;
+assert.deepEqual(
+  { minItems: composeScreensSchema?.minItems, maxItems: composeScreensSchema?.maxItems, additionalItems: composeScreensSchema?.additionalItems, tupleItems: composeScreensSchema?.items?.length },
+  { minItems: 1, maxItems: 1, additionalItems: false, tupleItems: 1 },
+);
+assert.match(compiledComposeTool?.description ?? "", /universal-model\/v2/u);
+assert.match(UNIVERSAL_COMPOSE_RESPONSE_CONTRACT, /exactly one item matching screenId/u);
+assert.ok(uiHtml.includes(UNIVERSAL_MODEL_CONTRACT_VERSION), "Compiled UI is missing the active Universal contract version.");
+assert.ok(uiHtml.includes("providerEvidence"), "Compiled UI is missing the sanitized Universal provider evidence boundary.");
+const compiledValidProviderCall = parseUniversalProviderResponse([{
+  type: "function_call",
+  call_id: "compiled_classify_01",
+  name: "classify_canvas_intent",
+  arguments: JSON.stringify({ intent: "create" }),
+}], "UNIVERSAL_CLASSIFY");
+assert.equal(compiledValidProviderCall.kind, "tool_calls");
+assert.deepEqual(compiledValidProviderCall.providerEvidence, {
+  evidenceVersion: 1,
+  contractVersion: UNIVERSAL_MODEL_CONTRACT_VERSION,
+  phase: "UNIVERSAL_CLASSIFY",
+  expectedTool: "classify_canvas_intent",
+  actualTools: ["classify_canvas_intent"],
+  outputItemTypes: ["function_call"],
+  observedCalls: [{ tool: "classify_canvas_intent", argumentsJsonValid: true, argumentKeyCount: 1 }],
+  issues: [],
+});
 for (const [source, output] of [
   ["src/companion/main.ts", "dist-companion/companion/main.js"],
   ["src/companion/server.ts", "dist-companion/companion/server.js"],

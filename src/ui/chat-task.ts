@@ -4176,7 +4176,7 @@ export async function runChatTask(task: ChatTask, deps: Dependencies): Promise<v
           await save();
           continue;
         }
-        const calls = task.pending;
+        const calls: ChatFunctionCall[] = task.pending.map((call) => ChatFunctionCallSchema.parse(call));
         if (
           task.generationIntent &&
           (task.intent === undefined || task.intent === "create") &&
@@ -5912,6 +5912,9 @@ export async function runChatTask(task: ChatTask, deps: Dependencies): Promise<v
           : {}),
         durationMs: turnDurationMs,
         ...(turn.timing ? { timing: turn.timing } : {}),
+        ...((turn.kind === "tool_calls" || turn.kind === "tool_validation") && turn.providerEvidence
+          ? { providerEvidence: turn.providerEvidence }
+          : {}),
         inputBytes: utf8Bytes(JSON.stringify(input)),
       });
       if (current) {

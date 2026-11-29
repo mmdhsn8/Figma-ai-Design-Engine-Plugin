@@ -29,7 +29,7 @@ import { streamAuthorizedChat } from "../src/ui/companion-client";
 import type { PluginToUIMessage } from "../src/shared/messages";
 import { UIToPluginSchema, PluginToUISchema } from "../src/shared/messages";
 import { FigmaToolBatchSchema } from "../src/shared/figma-tools";
-import { UNIVERSAL_CONTEXT_PREFIX } from "../src/shared/chat-tools";
+import { UNIVERSAL_CONTEXT_PREFIX, UNIVERSAL_MODEL_CONTRACT_VERSION, UNIVERSAL_COMPOSE_RESPONSE_CONTRACT } from "../src/shared/chat-tools";
 import { ONE_PIXEL_PNG } from "./visual-fixtures";
 import { FW5_VISUAL_REVIEW_RUBRIC } from "../src/shared/fw5-provider-visual-review";
 
@@ -321,7 +321,120 @@ describe("loopback companion", () => {
     expect(JSON.parse(harness.responsesRequests.at(-1)!.body)).toMatchObject({
       input, tool_choice: { type: "function", name: "plan_universal_project" }, parallel_tool_calls: false,
     });
-    expect(JSON.parse(harness.responsesRequests.at(-1)!.body).instructions).not.toContain("plan_canvas_task");
+    const provider = JSON.parse(harness.responsesRequests.at(-1)!.body) as {
+      instructions: string;
+      tools: Array<{ name: string; parameters: { properties?: Record<string, unknown>; required?: string[] } }>;
+    };
+    expect(provider.instructions).toContain("ProjectPlanDraftV1 fields with a required top-level visualLanguageV1");
+    expect(provider.instructions).not.toContain("plan_canvas_task");
+    const planTool = provider.tools.find(({ name }) => name === "plan_universal_project");
+    expect(planTool?.parameters.required).toContain("visualLanguageV1");
+    expect(planTool?.parameters.properties).not.toHaveProperty("projectId");
+  });
+
+  it("sends the diagnostic-free strict repair schema and explicit response contract to the provider", async () => {
+    const harness = await createHarness();
+    const token = await authorizeAndDiscover(harness);
+    await request(harness.handle, "/v1/smoke", { token, body: { model: "account-model" } });
+    const requestId = "repair-contract-0001_p6_screen-01_r1";
+    const response = await request(harness.handle, "/v1/chat", { token, body: {
+      requestId,
+      model: "account-model",
+      lifecycle: "UNIVERSAL_REPAIR",
+      input: [{ role: "user", content: `${UNIVERSAL_CONTEXT_PREFIX.repair}${JSON.stringify({
+        contract: "UniversalDesignProgramV1",
+        requestId,
+        context: {
+          screenId: "screen-01",
+          acceptedProgram: { screenId: "screen-01" },
+          boundedFindings: [{ code: "viewport_mismatch", path: "screens.0.viewport", message: "Use the planned viewport." }],
+        },
+      })}` }],
+    } });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("event: tool_validation");
+
+    const provider = JSON.parse(harness.responsesRequests.at(-1)!.body) as {
+      instructions: string;
+      tools: Array<{ name: string; description: string; parameters: { additionalProperties?: unknown; properties?: Record<string, unknown>; required?: string[] } }>;
+    };
+    const repairTool = provider.tools.find(({ name }) => name === "repair_design_program");
+    expect(repairTool?.parameters).toMatchObject({ additionalProperties: false, required: ["screenId", "program"] });
+    expect(repairTool?.parameters.properties).not.toHaveProperty("findings");
+    expect(repairTool?.description).toContain("Do not return a findings property");
+    expect(provider.instructions).toContain("Do not return a findings property");
+  });
+
+  it("sends the versioned exact-one-screen Compose schema through the active Companion provider path", async () => {
+    const harness = await createHarness();
+    const token = await authorizeAndDiscover(harness);
+    await request(harness.handle, "/v1/smoke", { token, body: { model: "account-model" } });
+    const requestId = "compose-contract-0001_p6_screen-01_c1";
+    const response = await request(harness.handle, "/v1/chat", { token, body: {
+      requestId,
+      model: "account-model",
+      lifecycle: "UNIVERSAL_COMPOSING",
+      input: [{ role: "user", content: `${UNIVERSAL_CONTEXT_PREFIX.compose}${JSON.stringify({
+        contractVersion: UNIVERSAL_MODEL_CONTRACT_VERSION,
+        contract: "UniversalSingleScreenDesignProgramV1",
+        requestId,
+        context: { currentScreen: { screenId: "screen-01", screenCount: 2 } },
+        instructions: UNIVERSAL_COMPOSE_RESPONSE_CONTRACT,
+      })}` }],
+    } });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("event: tool_validation");
+
+    const provider = JSON.parse(harness.responsesRequests.at(-1)!.body) as {
+      instructions: string;
+      tool_choice: { type: string; name: string };
+      tools: Array<{ name: string; description: string; parameters: { properties: { program: { properties: { screens: unknown } } } } }>;
+    };
+    expect(provider.instructions).toContain(`active Universal response contract is ${UNIVERSAL_MODEL_CONTRACT_VERSION}`);
+    expect(provider.tool_choice).toEqual({ type: "function", name: "compose_design_program" });
+    const composeTool = provider.tools.find(({ name }) => name === "compose_design_program");
+    expect(composeTool?.description).toContain(UNIVERSAL_COMPOSE_RESPONSE_CONTRACT);
+    expect(composeTool?.parameters.properties.program.properties.screens).toMatchObject({
+      type: "array",
+      minItems: 1,
+      maxItems: 1,
+      additionalItems: false,
+    });
+  });
+
+  it("captures a successful Universal provider response through the real Companion and UI client parser", async () => {
+    const functionCall = {
+      type: "function_call",
+      call_id: "classify_call_0001",
+      name: "classify_canvas_intent",
+      arguments: JSON.stringify({ intent: "create" }),
+    };
+    const harness = await createHarness({ chatResponses: [{ outputItems: [functionCall] }] });
+    const token = await authorizeAndDiscover(harness);
+    await request(harness.handle, "/v1/smoke", { token, body: { model: "account-model" } });
+    const requestId = "classify-success-evidence-0001";
+    const turn = await streamAuthorizedChat(
+      token,
+      requestId,
+      "account-model",
+      [{ role: "user", content: "Create a screen" }],
+      "UNIVERSAL_CLASSIFY",
+      async (_input, init) => request(harness.handle, "/v1/chat", {
+        token,
+        body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+        signal: init?.signal ?? undefined,
+      }),
+    );
+    expect(turn).toMatchObject({
+      kind: "tool_calls",
+      providerEvidence: {
+        contractVersion: UNIVERSAL_MODEL_CONTRACT_VERSION,
+        phase: "UNIVERSAL_CLASSIFY",
+        expectedTool: "classify_canvas_intent",
+        actualTools: ["classify_canvas_intent"],
+        issues: [],
+      },
+    });
   });
 
   it("rejects a delayed model catalog response after the authenticated account changes", async () => {

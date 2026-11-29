@@ -1,5 +1,5 @@
 import { CHAT_ABORT_ORIGINS, chatAbortOrigin } from "../shared/chat-cancellation";
-import { ChatTurnTimingSchema } from "../shared/chat-tools";
+import { ChatTurnTimingSchema, UniversalProviderEvidenceSchema } from "../shared/chat-tools";
 import { z } from "zod";
 import { COMPANION_BASE_URL } from "../companion/config";
 import { MAX_SCREEN_BYTES } from "../shared/generation-limits";
@@ -22,6 +22,7 @@ import {
   ChatFunctionCallValidationIssueSchema,
   ChatFunctionCallSchema,
   ChatInputItemSchema,
+  type UniversalProviderEvidence,
   type ChatLifecycleState,
   type ChatFunctionCall,
   type ChatFunctionCallValidationIssue,
@@ -285,12 +286,13 @@ export class CompanionClientError extends Error {
 
 export type AuthorizedChatTurn = (
   | { kind: "done"; text: string }
-  | { kind: "tool_validation"; issues: ChatFunctionCallValidationIssue[] }
+  | { kind: "tool_validation"; issues: ChatFunctionCallValidationIssue[]; providerEvidence?: UniversalProviderEvidence }
   | {
       kind: "tool_calls";
       calls: ChatFunctionCall[];
       functionCallItems: Extract<ChatInputItem, { type: "function_call" }>[];
       text: string;
+      providerEvidence?: UniversalProviderEvidence;
     }
 ) & { timing?: z.infer<typeof ChatTurnTimingSchema> };
 
@@ -836,6 +838,7 @@ async function readAuthorizedChatStream(
         .object({
           requestId: z.string(),
           issues: z.array(ChatFunctionCallValidationIssueSchema).min(1).max(8),
+          providerEvidence: UniversalProviderEvidenceSchema.optional(),
           timing: ChatTurnTimingSchema.optional(),
         })
         .strict()
@@ -844,6 +847,7 @@ async function readAuthorizedChatStream(
       return {
         kind: "tool_validation",
         issues: parsed.data.issues,
+        ...(parsed.data.providerEvidence ? { providerEvidence: parsed.data.providerEvidence } : {}),
         ...(parsed.data.timing ? { timing: { ...parsed.data.timing, companionHeadersMs } } : {}),
       };
     }
@@ -852,6 +856,7 @@ async function readAuthorizedChatStream(
         .object({
           requestId: z.string(),
           calls: z.array(ChatFunctionCallSchema).min(1).max(10),
+          providerEvidence: UniversalProviderEvidenceSchema.optional(),
           timing: ChatTurnTimingSchema.optional(),
           functionCallItems: z.array(ChatInputItemSchema).min(1).max(10),
           text: z
@@ -883,6 +888,7 @@ async function readAuthorizedChatStream(
       return {
         kind: "tool_calls",
         calls: parsed.data.calls,
+        ...(parsed.data.providerEvidence ? { providerEvidence: parsed.data.providerEvidence } : {}),
         functionCallItems: parsed.data.functionCallItems as Extract<
           ChatInputItem,
           { type: "function_call" }

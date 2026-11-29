@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { ChatTaskSchema, chatTaskRetryLabel, chatTaskSafeDiagnostic, type ChatTask } from "../src/shared/chat-task";
 import { checkpointJson, checkpointRevision, decodeChatTaskStorageMessage } from "../src/shared/chat-checkpoint-wire";
-import { ChatFunctionCallValidationError, ChatInputItemSchema, parseResponsesFunctionCalls, validateChatRequestInput, type ChatInputItem, type ChatLifecycleState } from "../src/shared/chat-tools";
+import { CHAT_FUNCTION_TOOLS, ChatFunctionCallSchema, ChatFunctionCallValidationError, ChatInputItemSchema, PersistedChatFunctionCallSchema, UNIVERSAL_MODEL_CONTRACT_VERSION, UNIVERSAL_REPAIR_RESPONSE_CONTRACT, parseResponsesFunctionCalls, parseUniversalProviderResponse, validateChatRequestInput, type ChatInputItem, type ChatLifecycleState } from "../src/shared/chat-tools";
 import { parseChatGenerationIntent, isClearCreateRequest } from "../src/shared/chat-generation";
 import { normalizeDesignProgramLayout, UniversalDesignProgramV1Schema, parseDesignProgram, type DesignProgramNode, type DesignProgramV1 } from "../src/shared/design-program";
 import { compositionVariationSeed, createDefaultVisualLanguage, type ProjectVisualLanguageV1 } from "../src/shared/design-composition";
@@ -21,6 +21,7 @@ import { FW7_BUILD_ID } from "../src/shared/fw7-feature";
 import { chatTaskBridge } from "../src/ui/chat-task-bridge";
 import { selectChatExecutionRoute } from "../src/ui/universal-design-route";
 import { createDesignContextController } from "../src/plugin/design-context-controller";
+import multiScreenComposeReplay from "./fixtures/universal-provider-replay.json";
 import { CONTEXT_COMPONENT_KEY, prepareContextReuse } from "../src/plugin/design-context-reuse";
 import { FW2_FEATURE, type ContextTicket } from "../src/shared/design-context";
 import { NativeRenderBridgeError, taskContextRequest } from "../src/ui/design-program-bridge";
@@ -333,13 +334,28 @@ function compositionTopology(root: DesignProgramV1["screens"][number]["root"]): 
 }
 
 function modelTurn(name: string, argumentsValue: unknown, index: number): AuthorizedChatTurn {
-  const calls = parseResponsesFunctionCalls([{
-    type: "function_call",
+  const functionCall = {
+    type: "function_call" as const,
     call_id: `universal-call-${String(index).padStart(4, "0")}`,
     name,
     arguments: JSON.stringify(argumentsValue),
-  }]);
-  return { kind: "tool_calls", calls, functionCallItems: calls.map(({ functionCall }) => functionCall), text: "" };
+  };
+  const lifecycle = name === "classify_canvas_intent" ? "UNIVERSAL_CLASSIFY"
+    : name === "plan_universal_project" ? "UNIVERSAL_PLANNING"
+    : name === "compose_design_program" ? "UNIVERSAL_COMPOSING"
+      : name === "repair_design_program" ? "UNIVERSAL_REPAIR" : undefined;
+  if (lifecycle) {
+    const parsed = parseUniversalProviderResponse([functionCall], lifecycle);
+    if (parsed.kind === "tool_validation") return parsed;
+    return { kind: "tool_calls", calls: parsed.calls, providerEvidence: parsed.providerEvidence, functionCallItems: parsed.calls.map(({ functionCall: item }) => item), text: "" };
+  }
+  try {
+    const calls = parseResponsesFunctionCalls([functionCall]);
+    return { kind: "tool_calls", calls, functionCallItems: calls.map(({ functionCall }) => functionCall), text: "" };
+  } catch (error) {
+    if (!(error instanceof ChatFunctionCallValidationError)) throw error;
+    return { kind: "tool_validation", issues: error.validationIssues };
+  }
 }
 
 function taskFor(input: Case): ChatTask {
@@ -401,8 +417,11 @@ function addContrastFailure(program: DesignProgramV1) {
 function makeHarness(input: Case, options: {
   longPlanRegion?: boolean;
   firstPlanMalformed?: boolean;
+  firstComposeMultiScreen?: boolean;
+  repeatComposeMultiScreen?: boolean;
   firstProgramViewportMismatch?: boolean;
   repairViewportMismatch?: boolean;
+  firstRepairFindingsEcho?: boolean;
   sparseConfirmation?: boolean;
   brandKit?: PinnedBrandKit;
   planLanguage?: ProjectVisualLanguageV1;
@@ -416,6 +435,7 @@ function makeHarness(input: Case, options: {
   maxConcurrentModelCalls?: 1 | 2;
 } = {}) {
   const task = taskFor(input);
+  const stopController = new AbortController();
   if (options.brandKit) task.brandKit = options.brandKit;
   const mock = createMockApi({ simulateFill: true });
   const controller = createDesignContextController(mock.api, Boolean(options.fw2), () => task.documentId);
@@ -474,6 +494,8 @@ function makeHarness(input: Case, options: {
   const lifecycles: string[] = [];
   const modelCompletionScreenIds: string[] = [];
   let providerCall = 0;
+  let multiScreenReplaySent = false;
+  let repairFindingsEchoSent = false;
   let authChecks = 0;
   const model = vi.fn<(
     items: ChatInputItem[], lifecycle: string, requestId?: string, signal?: AbortSignal,
@@ -555,6 +577,15 @@ function makeHarness(input: Case, options: {
           ? { preset: "desktop", width: 1440, height: 900 }
           : { preset: "mobile", width: 390, height: 844 };
       }
+      if (screenIndex === 0 && (options.repeatComposeMultiScreen || options.firstComposeMultiScreen && !multiScreenReplaySent)) {
+        for (let index = program.screens.length; index < multiScreenComposeReplay.responseShape.programScreenCount; index++) {
+          const replayScreenId = multiScreenComposeReplay.responseShape.programScreenIds[index];
+          const siblingIndex = Math.max(0, Number(replayScreenId?.slice(-2)) - 1);
+          const siblingProgram = programFor(input, siblingIndex % input.screens.length, options.sparseConfirmation ? 1 : 3);
+          program.screens.push(structuredClone(siblingProgram.screens[0]!));
+        }
+        multiScreenReplaySent = true;
+      }
       return modelTurn("compose_design_program", {
         screenId: `screen-${String(screenIndex + 1).padStart(2, "0")}`,
         program,
@@ -577,9 +608,11 @@ function makeHarness(input: Case, options: {
           ? { preset: "desktop", width: 1440, height: 900 }
           : { preset: "mobile", width: 390, height: 844 };
       }
+      const echoedFindings = options.firstRepairFindingsEcho && !repairFindingsEchoSent ? findings : undefined;
+      if (echoedFindings) repairFindingsEchoSent = true;
       return modelTurn("repair_design_program", {
         screenId,
-        findings,
+        ...(echoedFindings ? { findings: echoedFindings } : {}),
         program,
       }, index);
     }
@@ -590,7 +623,7 @@ function makeHarness(input: Case, options: {
     execute: vi.fn(async () => { throw new Error("Universal creates must not invoke legacy native operation planning."); }),
     save: vi.fn(async (snapshot: ChatTask) => { checkpoints.push(structuredClone(ChatTaskSchema.parse(snapshot))); }),
     progress: vi.fn(),
-    signal: new AbortController().signal,
+    signal: stopController.signal,
     now: () => 1_000 + providerCall * 10,
     assertAuthorized: vi.fn(async () => { authChecks++; }),
     readContext: options.fw2 ? readContext : undefined,
@@ -653,7 +686,7 @@ function makeHarness(input: Case, options: {
     timingEvidence: "mock" as const,
     maxConcurrentModelCalls: options.maxConcurrentModelCalls,
   };
-  return { task, mock, sent, checkpoints, modelInputs, lifecycles, modelCompletionScreenIds, model, deps, readContext, master, paintStyleId, variableId, get authChecks() { return authChecks; } };
+  return { task, mock, sent, checkpoints, modelInputs, lifecycles, modelCompletionScreenIds, model, deps, stopController, readContext, master, paintStyleId, variableId, get authChecks() { return authChecks; } };
 }
 
 function scriptedMarineCase(screenCount: number): Case {
@@ -1961,6 +1994,189 @@ describe("universal design Chat route", () => {
     expect(h.task.universalScreens?.[0]?.findings).toEqual([]);
     expect(h.deps.renderProgram).toHaveBeenCalledTimes(cases[0]!.screens.length);
     expect(h.model.mock.calls.map(([, lifecycle]) => lifecycle)).toContain("UNIVERSAL_REPAIR");
+  });
+
+  it("uses one strict repair contract at the provider and saved-call boundaries", () => {
+    const input = cases[0]!;
+    const program = programFor(input, 0);
+    const tool = CHAT_FUNCTION_TOOLS.find(({ name }) => name === "repair_design_program");
+    const parameters = tool?.parameters as { additionalProperties?: unknown; properties?: Record<string, unknown>; required?: string[] } | undefined;
+    expect(parameters).toMatchObject({ additionalProperties: false, required: ["screenId", "program"] });
+    expect(parameters?.properties).not.toHaveProperty("findings");
+    expect(tool?.description).toContain("Do not return a findings property");
+    expect(UNIVERSAL_REPAIR_RESPONSE_CONTRACT).toContain("only screenId and the complete corrected UniversalDesignProgramV1 program");
+
+    const args = { screenId: "screen-01", program };
+    const [call] = parseResponsesFunctionCalls([{
+      type: "function_call", call_id: "universal-repair-0001", name: "repair_design_program", arguments: JSON.stringify(args),
+    }]);
+    expect(call?.action).toMatchObject({ tool: "repair_design_program", screenId: "screen-01", program });
+    try {
+      parseResponsesFunctionCalls([{
+        type: "function_call", call_id: "universal-repair-0002", name: "repair_design_program",
+        arguments: JSON.stringify({ ...args, findings: [{ code: "repair", path: "program", message: "untrusted diagnostic" }] }),
+      }]);
+      throw new Error("A live repair call with extra diagnostic metadata must be rejected.");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ChatFunctionCallValidationError);
+      expect((error as ChatFunctionCallValidationError).validationIssues.flatMap(({ fieldPaths }) => fieldPaths)).toContain("arguments.findings");
+    }
+
+    const legacyFindings = [{ code: "viewport_mismatch", path: "screens.0.viewport", message: "Use the planned viewport." }];
+    const legacyArgs = { ...args, findings: legacyFindings };
+    const legacyEnvelope = {
+      callId: "universal-repair-legacy-1", name: "repair_design_program",
+      action: { tool: "repair_design_program", ...legacyArgs },
+      functionCall: { type: "function_call", call_id: "universal-repair-legacy-1", name: "repair_design_program", arguments: JSON.stringify(legacyArgs) },
+    };
+    expect(ChatFunctionCallSchema.safeParse(legacyEnvelope).success).toBe(false);
+    const savedLegacyCall = PersistedChatFunctionCallSchema.parse(legacyEnvelope);
+    expect(savedLegacyCall).toMatchObject({ action: { findings: legacyFindings } });
+    const restoredTask = taskFor(input);
+    restoredTask.lifecycle = "UNIVERSAL_REPAIR";
+    restoredTask.pending = [savedLegacyCall];
+    expect(ChatTaskSchema.parse(restoredTask).pending[0]?.action).toMatchObject({ findings: legacyFindings });
+  });
+
+  it("accepts the documented repair response without diagnostic echo and renders both screens", async () => {
+    const input = onlineShopCase("create 2 random screen");
+    const h = makeHarness(input, { firstProgramViewportMismatch: true });
+    await runChatTask(h.task, h.deps);
+
+    expect(h.task.status).toBe("completed");
+    expect(h.model.mock.calls.filter(([, lifecycle]) => lifecycle === "UNIVERSAL_REPAIR")).toHaveLength(1);
+    expect(h.task.universalScreens?.[0]?.schemaCorrections).toBe(0);
+    expect(h.task.universalScreens?.map(({ status }) => status)).toEqual(["verified", "verified"]);
+    expect(h.deps.renderProgram).toHaveBeenCalledTimes(2);
+  });
+
+  it("replays the sanitized two-screen Compose contract failure through the active parser and task coordinator", async () => {
+    expect(multiScreenComposeReplay).toMatchObject({
+      source: "synthetic_offline_reproduction",
+      capturedFromRealProvider: false,
+      phase: "UNIVERSAL_COMPOSING",
+      expectedTool: "compose_design_program",
+      responseShape: { programScreenCount: 2, programScreenIds: ["screen-01", "screen-02"] },
+      expectedValidation: { errorCode: "too_big", fieldPath: "arguments.program.screens" },
+    });
+    const input = onlineShopCase("create 2 random screen");
+    const h = makeHarness(input, { firstComposeMultiScreen: true, maxConcurrentModelCalls: 1 });
+    await runChatTask(h.task, h.deps);
+
+    expect(h.task.status).toBe("completed");
+    const providerMessages = h.modelInputs.flat().flatMap((item) => "role" in item && item.role === "user" ? [item.content] : []);
+    expect(providerMessages.some((content) => content.includes(`"contractVersion":"${UNIVERSAL_MODEL_CONTRACT_VERSION}"`))).toBe(true);
+    expect(providerMessages.some((content) => content.includes("UniversalSingleScreenDesignProgramV1"))).toBe(true);
+    const successfulUniversalRounds = h.task.modelRoundTrace.filter(({ lifecycle, outcome }) => lifecycle.startsWith("UNIVERSAL_") && outcome === "tool_calls");
+    expect(successfulUniversalRounds.filter(({ providerEvidence }) => !providerEvidence).map(({ lifecycle }) => lifecycle)).toEqual([]);
+    expect(successfulUniversalRounds.every(({ providerEvidence }) =>
+      providerEvidence?.contractVersion === UNIVERSAL_MODEL_CONTRACT_VERSION && providerEvidence.issues.length === 0,
+    )).toBe(true);
+    expect(h.task.universalMetrics).toMatchObject({ programRequests: 3, repairRequests: 0, nativeBatches: 2 });
+    expect(h.task.universalScreens?.map(({ screenId, status, schemaCorrections }) => ({ screenId, status, schemaCorrections }))).toEqual([
+      { screenId: "screen-01", status: "verified", schemaCorrections: 1 },
+      { screenId: "screen-02", status: "verified", schemaCorrections: 0 },
+    ]);
+    expect(h.deps.renderProgram).toHaveBeenCalledTimes(2);
+    expect(h.model.mock.calls.filter(([, lifecycle]) => lifecycle === "UNIVERSAL_REPAIR")).toHaveLength(0);
+    const failedRound = h.task.modelRoundTrace.find(({ outcome }) => outcome === "tool_validation");
+    expect(failedRound?.providerEvidence).toMatchObject({
+      contractVersion: UNIVERSAL_MODEL_CONTRACT_VERSION,
+      phase: "UNIVERSAL_COMPOSING",
+      expectedTool: "compose_design_program",
+      actualTools: ["compose_design_program"],
+      observedCalls: [{ programScreenCount: 2, screenIds: ["screen-01", "screen-02"] }],
+      issues: [{ errorCode: multiScreenComposeReplay.expectedValidation.errorCode, fieldPaths: [multiScreenComposeReplay.expectedValidation.fieldPath] }],
+    });
+    const rejectedCheckpoint = h.checkpoints.find(({ modelRoundTrace }) => modelRoundTrace.some(({ providerEvidence }) => providerEvidence?.observedCalls.some(({ programScreenCount }) => programScreenCount === 2)));
+    expect(rejectedCheckpoint?.universalScreens?.[0]?.program).toBeUndefined();
+  });
+
+  it("stops after the same Universal schema failure repeats instead of sending a blind correction loop", async () => {
+    const h = makeHarness(onlineShopCase("create 2 random screen"), { repeatComposeMultiScreen: true, maxConcurrentModelCalls: 1 });
+    await expect(runChatTask(h.task, h.deps)).rejects.toThrow("universal_schema_correction_repeated");
+
+    expect(h.task.status).toBe("failed");
+    expect(h.task.failure?.code).toBe("schema_correction_repeated");
+    expect(h.task.universalMetrics?.programRequests).toBe(2);
+    expect(h.deps.renderProgram).not.toHaveBeenCalled();
+    expect(h.task.modelRoundTrace.filter(({ outcome }) => outcome === "tool_validation")).toHaveLength(2);
+  });
+
+  it("resumes a saved legacy repair call only after matching its diagnostic echo to the checkpoint", async () => {
+    const input = onlineShopCase("create 2 random screen");
+    const h = makeHarness(input, { firstProgramViewportMismatch: true, maxConcurrentModelCalls: 1 });
+    const originalSave = h.deps.save.getMockImplementation()!;
+    let repairCheckpoint: ChatTask | undefined;
+    h.deps.save.mockImplementation(async (snapshot) => {
+      await originalSave(snapshot);
+      const first = snapshot.universalScreens?.[0];
+      if (!repairCheckpoint && first?.status === "repair_pending" && first.repairDispatches === 0) {
+        repairCheckpoint = structuredClone(snapshot);
+        h.stopController.abort();
+      }
+    });
+    await expect(runChatTask(h.task, h.deps)).rejects.toThrow(/request_cancelled/u);
+    expect(repairCheckpoint).toBeDefined();
+
+    const resumed = ChatTaskSchema.parse(repairCheckpoint);
+    const screen = resumed.universalScreens![0]!;
+    const correctedProgram = structuredClone(screen.program!);
+    correctedProgram.screens[0]!.viewport = resumed.projectPlan!.screens[0]!.viewport;
+    const echoedFindings = screen.findings!.map(({ code, path, message }) => ({ code, path, message }));
+    const callId = "legacy-repair-resume-1";
+    const makeLegacyCall = (findings: typeof echoedFindings) => {
+      const args = { screenId: screen.screenId, program: correctedProgram, findings };
+      return PersistedChatFunctionCallSchema.parse({
+        callId,
+        name: "repair_design_program",
+        action: { tool: "repair_design_program", ...args },
+        functionCall: { type: "function_call", call_id: callId, name: "repair_design_program", arguments: JSON.stringify(args) },
+      });
+    };
+    const mismatchedCall = makeLegacyCall(echoedFindings.map((finding) => ({ ...finding, message: `${finding.message} edited` })));
+    resumed.pending = [mismatchedCall];
+    resumed.recent = [mismatchedCall.functionCall];
+    resumed.status = "ready";
+    delete resumed.failure;
+    delete resumed.error;
+    screen.repairAttempts = 0;
+    h.deps.signal = new AbortController().signal;
+    await expect(runChatTask(resumed, h.deps)).rejects.toThrow("repair_scope_mismatch");
+    expect(resumed.pending).toHaveLength(1);
+    expect(h.deps.renderProgram).not.toHaveBeenCalled();
+
+    const legacyCall = makeLegacyCall(echoedFindings);
+    resumed.pending = [legacyCall];
+    resumed.recent = [legacyCall.functionCall];
+    resumed.status = "ready";
+    delete resumed.failure;
+    delete resumed.error;
+    h.deps.signal = new AbortController().signal;
+
+    await runChatTask(resumed, h.deps);
+    expect(resumed.status).toBe("completed");
+    expect(resumed.pending).toEqual([]);
+    expect(resumed.universalScreens?.map(({ screenId, status }) => [screenId, status])).toEqual([
+      ["screen-01", "verified"], ["screen-02", "verified"],
+    ]);
+    expect(h.model.mock.calls.filter(([, lifecycle]) => lifecycle === "UNIVERSAL_REPAIR")).toHaveLength(0);
+    expect(h.deps.renderProgram).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects echoed repair diagnostics explicitly, then accepts a corrected strict response", async () => {
+    const input = onlineShopCase("create 2 random screen");
+    const h = makeHarness(input, { firstProgramViewportMismatch: true, firstRepairFindingsEcho: true });
+    await runChatTask(h.task, h.deps);
+
+    expect(h.task.status).toBe("completed");
+    expect(h.task.universalMetrics).toMatchObject({ repairRequests: 2, nativeBatches: 2 });
+    expect(h.task.universalScreens?.[0]).toMatchObject({ status: "verified", schemaCorrections: 1, repairAttempts: 1 });
+    expect(h.model.mock.calls.filter(([, lifecycle]) => lifecycle === "UNIVERSAL_REPAIR")).toHaveLength(2);
+    const repairInputs = h.model.mock.calls.filter(([, lifecycle]) => lifecycle === "UNIVERSAL_REPAIR").map(([items]) => items);
+    const retryContent = [...repairInputs[1]!].reverse().find((item) => "role" in item && item.role === "user");
+    expect(retryContent && "content" in retryContent ? retryContent.content : "").toContain("findings and diagnostics are controller-owned and must not be returned");
+    expect(h.deps.renderProgram).toHaveBeenCalledTimes(2);
   });
 
   it("refuses to re-label a sibling screen response and resumes the correct screen", async () => {

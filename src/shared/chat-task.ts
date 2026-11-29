@@ -14,9 +14,11 @@ import {
   ChatTurnTimingSchema,
   PlannedPropertyEditSchema,
   ChatFunctionCallSchema,
+  PersistedChatFunctionCallSchema,
   ChatLifecycleStateSchema,
   ChatInputItemSchema,
   CHAT_TOOL_NAMES,
+  UniversalProviderEvidenceSchema,
 } from "./chat-tools.js";
 import {
   AutoLayoutRepairReportSchema,
@@ -665,7 +667,7 @@ export const ChatTaskSchema = z
           .strict(),
       )
       .max(CHAT_TASK_MAX_LEDGER_ENTRIES),
-    pending: z.array(ChatFunctionCallSchema).max(10),
+    pending: z.array(PersistedChatFunctionCallSchema).max(10),
     recent: z.array(ChatInputItemSchema).max(20),
     starts: z.array(z.number().int().nonnegative()).max(40),
     rounds: z.number().int().min(0).max(100),
@@ -687,6 +689,7 @@ export const ChatTaskSchema = z
               .max(64 * 1024)
               .optional(),
             timing: ChatTurnTimingSchema.optional(),
+            providerEvidence: UniversalProviderEvidenceSchema.optional(),
           })
           .strict(),
       )

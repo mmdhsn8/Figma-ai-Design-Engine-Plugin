@@ -5,7 +5,7 @@ import {
   type FigmaToolAction,
 } from "./figma-tools.js";
 import { DESIGN_PATTERN_IDS } from "./design-patterns.js";
-import { DesignProgramV1Schema, UniversalDesignProgramV1Schema } from "./design-program.js";
+import { DesignProgramV1Schema, UniversalSingleScreenDesignProgramV1Schema } from "./design-program.js";
 import { ProjectPlanDraftSchema } from "./universal-design.js";
 import { ProjectVisualLanguageV1Schema } from "./design-composition.js";
 import { utf8Bytes } from "./generation-limits.js";
@@ -294,17 +294,32 @@ export const PlanUniversalProjectActionSchema = ProjectPlanDraftSchema.extend({
 
 const universalProgramActionFields = {
   screenId: z.string().regex(/^screen-(?:0[1-9]|10)$/u),
-  program: UniversalDesignProgramV1Schema,
+  program: UniversalSingleScreenDesignProgramV1Schema,
 };
 export const ComposeDesignProgramActionSchema = z
   .object({ tool: z.literal("compose_design_program"), ...universalProgramActionFields })
   .strict()
   .superRefine((action, context) => {
-    if (action.program.screens.length !== 1 || action.program.screens[0]?.id !== action.screenId)
-      context.addIssue({ code: "custom", path: ["program", "screens"], message: "Compose exactly the requested planned screen." });
+    if (action.program.screens[0]?.id !== action.screenId)
+      context.addIssue({ code: "custom", path: ["program", "screens", 0, "id"], message: "Compose the requested planned screen ID." });
   });
 
 export const RepairDesignProgramActionSchema = z
+  .object({
+    tool: z.literal("repair_design_program"),
+    screenId: universalProgramActionFields.screenId,
+    program: UniversalSingleScreenDesignProgramV1Schema,
+  })
+  .strict()
+  .superRefine((action, context) => {
+    if (action.program.screens[0]?.id !== action.screenId)
+      context.addIssue({ code: "custom", path: ["program", "screens", 0, "id"], message: "Repair only the requested planned screen ID." });
+  });
+
+// Phase 6 checkpoints written before the repair contract was corrected may contain
+// a diagnostics echo. This shape is accepted only when restoring those saved calls;
+// the live provider schema below intentionally does not expose it.
+const LegacyPendingRepairDesignProgramActionSchema = z
   .object({
     tool: z.literal("repair_design_program"),
     screenId: universalProgramActionFields.screenId,
@@ -321,43 +336,50 @@ export const RepairDesignProgramActionSchema = z
       context.addIssue({ code: "custom", path: ["program", "screens"], message: "Repair only the requested planned screen." });
   });
 
-export const ChatFunctionCallSchema = z
-  .object({
+const liveChatActionSchema = z.union([
+  FigmaToolActionSchema,
+  ChatCanvasIntentActionSchema,
+  ChatPlanActionSchema,
+  ChatStageActionSchema,
+  PlanUniversalProjectActionSchema,
+  ComposeDesignProgramActionSchema,
+  RepairDesignProgramActionSchema,
+]);
+const persistedChatActionSchema = z.union([
+  FigmaToolActionSchema,
+  ChatCanvasIntentActionSchema,
+  ChatPlanActionSchema,
+  ChatStageActionSchema,
+  PlanUniversalProjectActionSchema,
+  ComposeDesignProgramActionSchema,
+  RepairDesignProgramActionSchema,
+  LegacyPendingRepairDesignProgramActionSchema,
+]);
+function chatFunctionCallEnvelope<TAction extends z.ZodTypeAny>(action: TAction) {
+  return z.object({
     callId: CallIdSchema,
     name: ChatToolNameSchema,
-    action: z.union([
-      FigmaToolActionSchema,
-      ChatCanvasIntentActionSchema,
-      ChatPlanActionSchema,
-      ChatStageActionSchema,
-      PlanUniversalProjectActionSchema,
-      ComposeDesignProgramActionSchema,
-      RepairDesignProgramActionSchema,
-    ]),
+    action,
     normalizedPlanningMetadata: z.boolean().optional(),
     normalizedInspectionParameters: z.boolean().optional(),
     stateRedirectedPlanning: z.boolean().optional(),
-    functionCall: z
-      .object({
-        type: z.literal("function_call"),
-        call_id: CallIdSchema,
-        name: ChatToolNameSchema,
-        arguments: z.string().max(24_000),
-      })
-      .strict(),
-  })
-  .strict()
-  .superRefine((call, context) => {
-    if (
-      call.name !== call.action.tool ||
-      call.functionCall.name !== call.name ||
-      call.functionCall.call_id !== call.callId
-    )
-      context.addIssue({
-        code: "custom",
-        message: "Function-call identity must match its allowlisted action.",
-      });
+    functionCall: z.object({
+      type: z.literal("function_call"),
+      call_id: CallIdSchema,
+      name: ChatToolNameSchema,
+      arguments: z.string().max(24_000),
+    }).strict(),
+  }).strict().superRefine((call, context) => {
+    const record = call as unknown as { callId: string; name: string; action: { tool: string }; functionCall: { call_id: string; name: string } };
+    if (record.name !== record.action.tool || record.functionCall.name !== record.name || record.functionCall.call_id !== record.callId)
+      context.addIssue({ code: "custom", message: "Function-call identity must match its allowlisted action." });
   });
+}
+
+// Live provider and Companion traffic use only current contracts. Saved task
+// checkpoints may read the old diagnostic-echo repair envelope for recovery.
+export const ChatFunctionCallSchema = chatFunctionCallEnvelope(liveChatActionSchema);
+export const PersistedChatFunctionCallSchema = chatFunctionCallEnvelope(persistedChatActionSchema);
 
 export type ChatInputItem = z.infer<typeof ChatInputItemSchema>;
 
@@ -451,6 +473,7 @@ export function validateChatRequestInput(input: unknown[], lifecycle: ChatLifecy
 }
 
 export type ChatFunctionCall = z.infer<typeof ChatFunctionCallSchema>;
+export type PersistedChatFunctionCall = z.infer<typeof PersistedChatFunctionCallSchema>;
 export type ChatAction = FigmaToolAction;
 
 export function trimChatInputHistory(input: ChatInputItem[], maxItems = 28): ChatInputItem[] {
@@ -467,9 +490,19 @@ export function trimChatInputHistory(input: ChatInputItem[], maxItems = 28): Cha
 
 type ChatToolName = (typeof CHAT_TOOL_NAMES)[number];
 
+export const UNIVERSAL_MODEL_CONTRACT_VERSION = "universal-model/v2" as const;
+export const UNIVERSAL_CLASSIFY_RESPONSE_CONTRACT =
+  `Contract ${UNIVERSAL_MODEL_CONTRACT_VERSION}: return exactly one classify_canvas_intent call with an allowlisted intent and only the optional targetName when needed.`;
+export const UNIVERSAL_REPAIR_RESPONSE_CONTRACT =
+  `Contract ${UNIVERSAL_MODEL_CONTRACT_VERSION}: return exactly one repair_design_program call with only screenId and the complete corrected UniversalDesignProgramV1 program. The program's screens array must contain exactly one item matching screenId. Do not return a findings property, diagnostic metadata, prose, or sibling screens. The findings and diagnostics are controller-owned and must not be returned or modified; use the bounded findings in request context as read-only repair instructions. Preserve the saved screen identity, shared visual language, valid node IDs, user copy, RTL/LTR direction, pinned revisions and visual intent.`;
+export const UNIVERSAL_PLAN_RESPONSE_CONTRACT =
+  `Contract ${UNIVERSAL_MODEL_CONTRACT_VERSION}: return exactly one plan_universal_project call. Its arguments are ProjectPlanDraftV1 fields with a required top-level visualLanguageV1; do not include final runtime fields such as version, taskId or projectId.`;
+export const UNIVERSAL_COMPOSE_RESPONSE_CONTRACT =
+  `Contract ${UNIVERSAL_MODEL_CONTRACT_VERSION}: return exactly one compose_design_program call with only screenId and program. program must be one complete UniversalDesignProgramV1 whose screens array contains exactly one item matching screenId. Never include sibling planned screens in this call.`;
+
 const descriptions: Record<ChatToolName, string> = {
   classify_canvas_intent:
-    "Classify a canvas-related user request before any other canvas tool unless intent is already checkpointed: create new work, edit existing nodes, inspect/report existing work, explain the observed state, or continue prior work. When the user or recent conversation identifies a project/screen, include its exact targetName. Call alone once. Never reclassify saved intent or classify an edit as create.",
+    `${UNIVERSAL_CLASSIFY_RESPONSE_CONTRACT} Classify a canvas-related user request before any other canvas tool unless intent is already checkpointed: create new work, edit existing nodes, inspect/report existing work, explain the observed state, or continue prior work. When the user or recent conversation identifies a project/screen, include its exact targetName. Call alone once. Never reclassify saved intent or classify an edit as create.`,
   plan_canvas_task:
     "For create/edit/continue only, call alone once after intent classification. For edit, the native controller performs discovery and inspection first; include targetRefs copied exactly from the verified target evidence, including the existing root frame, and use only those refs for existing nodes. Return an internal concise design brief and 1–12 ordered stages. Include designName when the user named a project. Each stage needs a goal, stable logicalRefs for only required acceptance nodes, measurable completionCriteria, and estimatedMutations when known. Optional screen-planning metadata may include purpose, priority, navigation, dependsOn, contentPlaceholders, and componentOpportunities; populate it when the task requests a multi-screen design. For a mobile screen stage, put its page-root viewport frame first in logicalRefs and size it exactly to brief.viewport; make content flow inside nested frames, using explicit vertical overflow only for intentional scrolling. For a new design, logicalRefs are fresh task-local aliases to create in this task, never unrelated page-history refs. For a stage that only updates properties of one existing node, include propertyEdit with tool set_properties, the exact ref, and the requested properties even if native evidence already matches. For edits, use the smallest plan that satisfies the request: a one-property change is one mutation on its existing target. Existing verified logicalRefs may be reused as acceptance evidence and do not each require a mutation. Do not add collateral refs or operations. Estimates are advisory and are not outstanding-operation requirements. Use exact inspected refs and their pageId. Do not replace or delete existing root frames. Work over 32 mutations continues in deterministic local segments; do not replan for that internal boundary. Preserve existing document styles/tokens and requested colors. No canvas edits in this call.",
   complete_canvas_stage:
@@ -493,20 +526,57 @@ const descriptions: Record<ChatToolName, string> = {
     "Explicitly move an inspected or current-task native node to a frame/component using logical refs when the requested task calls for that move. The executor rejects stale parent identity and cycles; it does not infer authorization from append_child.",
   get_operation_status: "Read the saved status of a prior operation by operation ID.",
   plan_universal_project:
-    "Create one open-domain ProjectPlanV1 for the already checkpointed new design request. Use free-form product purpose, entities, roles and domain tags; return the exact requested screen count when one was given, otherwise choose 1–10 distinct useful screens. Each screen needs one purpose, 1–6 semantic content regions, user task, entry/exit, relationships, density and scroll intent. Define one shared ProjectVisualLanguageV1 for light/dark mode, semantic colors, typography, spacing, radii, navigation language and rationale. Respect the task-pinned Brand Kit and explicit user style choices. Distinguish requested from inferred screens, facts from assumptions, and never invent real records. No document inspection or canvas mutation.",
+    `${UNIVERSAL_PLAN_RESPONSE_CONTRACT} Use free-form product purpose, entities, roles and domain tags; return the exact requested screen count when one was given, otherwise choose 1–10 distinct useful screens. Each screen needs one purpose, 1–6 semantic content regions, user task, entry/exit, relationships, density and scroll intent. Define one shared ProjectVisualLanguageV1 for light/dark mode, semantic colors, typography, spacing, radii, navigation language and rationale. Respect the task-pinned Brand Kit and explicit user style choices. Distinguish requested from inferred screens, facts from assumptions, and never invent real records. No document inspection or canvas mutation.`,
   compose_design_program:
-    "Compose exactly one planned screen as a complete DesignProgramV1 with shared visualLanguageV1 and screen-level compositionV1. Match the supplied stable screen ID, viewport, language, direction, variation seed and pinned revisions. Every node, including descendants and component roots, needs separate width and height objects such as {\"mode\":\"fixed\",\"value\":120}. Modes are fixed, hug, and fill. The viewport width and height remain numbers. Map every planned region to a unique editable container. For repeated fixed-size elements, optionally declare local masters in componentsV1 and reference their IDs from fixed-size instance nodes. Repeat reused master definitions exactly. Masters cannot contain images or other instances. Use only authorized Brand Kit asset IDs and declare their provenance. No URLs, executable code, unrequested screens or guessed document refs.",
+    `${UNIVERSAL_COMPOSE_RESPONSE_CONTRACT} Match the supplied stable screen ID, viewport, language, direction, variation seed and pinned revisions. Every node, including descendants and component roots, needs separate width and height objects such as {"mode":"fixed","value":120}. Modes are fixed, hug, and fill. The viewport width and height remain numbers. Map every planned region to a unique editable container. For repeated fixed-size elements, optionally declare local masters in componentsV1 and reference their IDs from fixed-size instance nodes. Repeat reused master definitions exactly. Masters cannot contain images or other instances. Use only authorized Brand Kit asset IDs and declare their provenance. No URLs, executable code, unrequested screens or guessed document refs.`,
   repair_design_program:
-    "Repair only the supplied one-screen DesignProgramV1 fields identified by the bounded findings. Preserve the shared project visual language, valid content, stable IDs, screen identity, scope and visual intent. Return one complete corrected program; use only pinned Brand Kit assets from supplied context, and do not add screens, tools, external assets or executable content.",
+    `${UNIVERSAL_REPAIR_RESPONSE_CONTRACT} Use only pinned Brand Kit assets from supplied context, and do not add tools, external assets or executable content.`,
 };
 
+/** The same phase contract schemas drive provider JSON Schema and runtime parsing. */
+export const UNIVERSAL_MODEL_CONTRACTS = Object.freeze({
+  version: UNIVERSAL_MODEL_CONTRACT_VERSION,
+  classification: Object.freeze({
+    lifecycle: "UNIVERSAL_CLASSIFY" as const,
+    toolName: "classify_canvas_intent" as const,
+    actionSchema: ChatCanvasIntentActionSchema,
+    responseContract: UNIVERSAL_CLASSIFY_RESPONSE_CONTRACT,
+  }),
+  planning: Object.freeze({
+    lifecycle: "UNIVERSAL_PLANNING" as const,
+    toolName: "plan_universal_project" as const,
+    actionSchema: PlanUniversalProjectActionSchema,
+    responseContract: UNIVERSAL_PLAN_RESPONSE_CONTRACT,
+  }),
+  composition: Object.freeze({
+    lifecycle: "UNIVERSAL_COMPOSING" as const,
+    toolName: "compose_design_program" as const,
+    actionSchema: ComposeDesignProgramActionSchema,
+    responseContract: UNIVERSAL_COMPOSE_RESPONSE_CONTRACT,
+  }),
+  repair: Object.freeze({
+    lifecycle: "UNIVERSAL_REPAIR" as const,
+    toolName: "repair_design_program" as const,
+    actionSchema: RepairDesignProgramActionSchema,
+    responseContract: UNIVERSAL_REPAIR_RESPONSE_CONTRACT,
+  }),
+});
+
+export function universalModelContractForLifecycle(lifecycle: ChatLifecycleState) {
+  if (lifecycle === UNIVERSAL_MODEL_CONTRACTS.classification.lifecycle) return UNIVERSAL_MODEL_CONTRACTS.classification;
+  if (lifecycle === UNIVERSAL_MODEL_CONTRACTS.planning.lifecycle) return UNIVERSAL_MODEL_CONTRACTS.planning;
+  if (lifecycle === UNIVERSAL_MODEL_CONTRACTS.composition.lifecycle) return UNIVERSAL_MODEL_CONTRACTS.composition;
+  if (lifecycle === UNIVERSAL_MODEL_CONTRACTS.repair.lifecycle) return UNIVERSAL_MODEL_CONTRACTS.repair;
+  return undefined;
+}
+
 function actionSchema(name: ChatToolName): z.ZodType {
-  if (name === "classify_canvas_intent") return ChatCanvasIntentActionSchema;
+  if (name === UNIVERSAL_MODEL_CONTRACTS.classification.toolName) return UNIVERSAL_MODEL_CONTRACTS.classification.actionSchema;
   if (name === "plan_canvas_task") return ChatPlanActionSchema;
   if (name === "complete_canvas_stage") return ChatStageActionSchema;
-  if (name === "plan_universal_project") return PlanUniversalProjectActionSchema;
-  if (name === "compose_design_program") return ComposeDesignProgramActionSchema;
-  if (name === "repair_design_program") return RepairDesignProgramActionSchema;
+  if (name === UNIVERSAL_MODEL_CONTRACTS.planning.toolName) return UNIVERSAL_MODEL_CONTRACTS.planning.actionSchema;
+  if (name === UNIVERSAL_MODEL_CONTRACTS.composition.toolName) return UNIVERSAL_MODEL_CONTRACTS.composition.actionSchema;
+  if (name === UNIVERSAL_MODEL_CONTRACTS.repair.toolName) return UNIVERSAL_MODEL_CONTRACTS.repair.actionSchema;
   const schema = FigmaToolActionSchema.options.find((option) => option.shape.tool.value === name);
   if (!schema) throw new Error(`Missing action schema for ${name}.`);
   return schema;
@@ -649,6 +719,100 @@ export const ChatFunctionCallValidationIssueSchema = z
   })
   .strict();
 export type ChatFunctionCallValidationIssue = z.infer<typeof ChatFunctionCallValidationIssueSchema>;
+
+const UniversalContractLifecycleSchema = z.enum([
+  "UNIVERSAL_CLASSIFY",
+  "UNIVERSAL_PLANNING",
+  "UNIVERSAL_COMPOSING",
+  "UNIVERSAL_REPAIR",
+]);
+const UniversalExpectedToolSchema = z.enum([
+  "classify_canvas_intent",
+  "plan_universal_project",
+  "compose_design_program",
+  "repair_design_program",
+]);
+export const UniversalProviderEvidenceSchema = z.object({
+  evidenceVersion: z.literal(1),
+  contractVersion: z.literal(UNIVERSAL_MODEL_CONTRACT_VERSION),
+  phase: UniversalContractLifecycleSchema,
+  expectedTool: UniversalExpectedToolSchema,
+  actualTools: z.array(z.union([ChatToolNameSchema, z.literal("unknown")])).max(10),
+  outputItemTypes: z.array(z.enum(["function_call", "function_call_output", "message", "other"])).max(20),
+  observedCalls: z.array(z.object({
+    tool: z.union([ChatToolNameSchema, z.literal("unknown")]).optional(),
+    argumentsJsonValid: z.boolean(),
+    argumentKeyCount: z.number().int().min(0).max(128).optional(),
+    programScreenCount: z.number().int().min(0).max(1_000).optional(),
+    screenIds: z.array(z.string().regex(/^screen-(?:0[1-9]|10)$/u)).max(10).optional(),
+  }).strict()).max(10),
+  issues: z.array(z.object({
+    stage: ChatFunctionCallValidationIssueSchema.shape.stage,
+    errorCode: ChatFunctionCallValidationIssueSchema.shape.errorCode,
+    fieldPaths: ChatFunctionCallValidationIssueSchema.shape.fieldPaths,
+  }).strict()).max(8),
+}).strict();
+export type UniversalProviderEvidence = z.infer<typeof UniversalProviderEvidenceSchema>;
+
+/** Captures structural provider evidence only; no argument values, copy, prompts, call IDs, or credentials are retained. */
+export function captureUniversalProviderEvidence(
+  phase: ChatLifecycleState,
+  output: unknown,
+  issues: readonly ChatFunctionCallValidationIssue[],
+): UniversalProviderEvidence | undefined {
+  const contract = universalModelContractForLifecycle(phase);
+  if (!contract) return undefined;
+  const items = Array.isArray(output) ? output.slice(0, 20) : [];
+  const outputItemTypes = items.map((item) => {
+    if (!isRecord(item)) return "other" as const;
+    if (item.type === "function_call" || item.type === "function_call_output" || item.type === "message") return item.type;
+    return "other" as const;
+  });
+  const observedCalls = items.flatMap((item) => {
+    if (!isRecord(item) || item.type !== "function_call") return [];
+    const parsedTool = ChatToolNameSchema.safeParse(item.name);
+    let args: unknown;
+    let argumentsJsonValid = false;
+    if (typeof item.arguments === "string" && item.arguments.length <= 24_000) {
+      try {
+        args = JSON.parse(item.arguments) as unknown;
+        argumentsJsonValid = isRecord(args);
+      } catch {
+        // Only record the parse outcome; the rejected bytes are intentionally omitted.
+      }
+    }
+    const argument = isRecord(args) ? args : undefined;
+    const program = argument && isRecord(argument.program) ? argument.program : undefined;
+    const screens = program && Array.isArray(program.screens) ? program.screens : undefined;
+    const screenIds = screens?.flatMap((screen) =>
+      isRecord(screen) && typeof screen.id === "string" && /^screen-(?:0[1-9]|10)$/u.test(screen.id)
+        ? [screen.id]
+        : [],
+    );
+    return [{
+      ...(parsedTool.success ? { tool: parsedTool.data } : { tool: "unknown" as const }),
+      argumentsJsonValid,
+      ...(argument ? { argumentKeyCount: Math.min(Object.keys(argument).length, 128) } : {}),
+      ...(screens ? { programScreenCount: Math.min(screens.length, 1_000) } : {}),
+      ...(screenIds?.length ? { screenIds: screenIds.slice(0, 10) } : {}),
+    }];
+  }).slice(0, 10);
+  const actualTools = [...new Set(observedCalls.map(({ tool }) => tool ?? "unknown"))].slice(0, 10);
+  return UniversalProviderEvidenceSchema.parse({
+    evidenceVersion: 1,
+    contractVersion: UNIVERSAL_MODEL_CONTRACT_VERSION,
+    phase,
+    expectedTool: contract.toolName,
+    actualTools,
+    outputItemTypes,
+    observedCalls,
+    issues: issues.slice(0, 8).map(({ stage, errorCode, fieldPaths }) => ({
+      stage,
+      errorCode,
+      fieldPaths: fieldPaths.slice(0, 10),
+    })),
+  });
+}
 
 export function missingStructuredChatCall(text: string, refused = false): ChatFunctionCallValidationIssue {
   let errorCode = refused ? "provider_refusal" : text.trim() ? "unexpected_prose" : "missing_tool_call";
@@ -827,6 +991,57 @@ export function parseResponsesFunctionCalls(output: unknown): ChatFunctionCall[]
   }
   if (issues.length) throw new ChatFunctionCallValidationError(issues.slice(0, 80));
   return calls;
+}
+
+export type UniversalProviderParseResult =
+  | { kind: "tool_calls"; calls: ChatFunctionCall[]; providerEvidence: UniversalProviderEvidence }
+  | { kind: "tool_validation"; issues: ChatFunctionCallValidationIssue[]; providerEvidence: UniversalProviderEvidence };
+
+/** Shared active-provider and offline-replay boundary for the versioned Universal tool contract. */
+export function parseUniversalProviderResponse(
+  output: unknown,
+  phase: ChatLifecycleState,
+  responseText = "",
+  refused = false,
+): UniversalProviderParseResult {
+  const contract = universalModelContractForLifecycle(phase);
+  if (!contract) throw new Error("universal_contract_phase_required");
+  const reject = (issues: ChatFunctionCallValidationIssue[]): UniversalProviderParseResult => {
+    const safeIssues = issues.slice(0, 8).map(({ stage, errorCode, fieldPaths }) => ({
+      toolName: contract.toolName,
+      stage,
+      errorCode,
+      fieldPaths: fieldPaths.slice(0, 10),
+    }));
+    return {
+      kind: "tool_validation",
+      issues: safeIssues,
+      providerEvidence: captureUniversalProviderEvidence(phase, output, safeIssues)!,
+    };
+  };
+  let calls: ChatFunctionCall[];
+  try {
+    calls = parseResponsesFunctionCalls(output);
+  } catch (error) {
+    if (!(error instanceof ChatFunctionCallValidationError)) throw error;
+    return reject(error.validationIssues);
+  }
+  if (calls.length !== 1)
+    return reject([calls.length
+      ? { stage: "call_set", errorCode: "unexpected_tool_count", fieldPaths: ["calls"] }
+      : missingStructuredChatCall(responseText, refused)]);
+  if (calls[0]?.name !== contract.toolName)
+    return reject([{
+      toolName: contract.toolName,
+      stage: "call_set",
+      errorCode: "tool_not_available_for_state",
+      fieldPaths: [`state.${phase}`],
+    }]);
+  return {
+    kind: "tool_calls",
+    calls,
+    providerEvidence: captureUniversalProviderEvidence(phase, output, [])!,
+  };
 }
 
 function validationIssues(
