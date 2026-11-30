@@ -3,6 +3,7 @@ import { CHAT_ABORT_ORIGINS } from "./chat-cancellation.js";
 import { DESIGN_PROGRAM_VERSION, DesignProgramV1Schema } from "./design-program.js";
 import { createDefaultVisualLanguage, ProjectVisualLanguageV1Schema } from "./design-composition.js";
 import { VisualQaOutcomeV1Schema } from "./fw5-visual-qa.js";
+import { SEMANTIC_SCREEN_SPEC_VERSION, SemanticScreenSpecV1Schema } from "./semantic-screen.js";
 
 const text = (maximum: number, minimum = 1) => z.string().trim().min(minimum).max(maximum);
 const orderRef = z.number().int().min(0).max(9);
@@ -231,6 +232,7 @@ export const UniversalJobManifestV1Schema = z
     skills: z.array(z.object({ id: text(80), revisionId: text(120) }).strict()).max(3),
     capabilities: z.array(z.enum(["native-frame", "native-text", "native-shape", "auto-layout", "vertical-scroll", "local-placeholder-only", "pinned-brand-assets", "task-scoped-readback"])).max(12),
     layoutCapabilities: z.array(z.enum(["auto-layout", "fill-and-hug-sizing", "bounded-wrap", "vertical-scroll", "native-components", "editable-text"])).max(8),
+    semanticCompiler: z.object({ mode: z.literal("semantic-v1"), specVersion: z.literal(SEMANTIC_SCREEN_SPEC_VERSION), compilerVersion: z.literal("semantic-screen-compiler/v1") }).strict().optional(),
     fingerprint: z.string().regex(/^ujm1-[a-f0-9]{16}$/u),
   })
   .strict()
@@ -269,8 +271,8 @@ export const UniversalDesignTraceEventSchema = z.object({
   engineRoute: z.literal("universal-design-v1"),
   buildId: z.literal(UNIVERSAL_DESIGN_TRACE_BUILD_ID),
   stageId: z.string().regex(/^(?:task|screen-(?:0[1-9]|10))$/u),
-  stage: z.enum(["intent", "plan", "compose", "repair", "normalize", "preflight", "persistence", "native_render", "native_readback", "visual_capture", "visual_review", "visual_repair", "verification", "task"]),
-  event: z.enum(["request_started", "request_completed", "request_failed", "checkpoint_saved", "program_normalized", "preflight_completed", "render_dispatched", "render_acknowledged", "native_boundary", "readback_completed", "recovered", "task_completed"]),
+  stage: z.enum(["intent", "plan", "compose", "repair", "compile", "normalize", "preflight", "persistence", "native_render", "native_readback", "visual_capture", "visual_review", "visual_repair", "verification", "task"]),
+  event: z.enum(["request_started", "request_completed", "request_failed", "checkpoint_saved", "semantic_compiled", "program_normalized", "preflight_completed", "render_dispatched", "render_acknowledged", "native_boundary", "readback_completed", "recovered", "task_completed"]),
   outcome: z.enum(["started", "completed", "failed", "recovered"]),
   nativeBoundary: z.enum(["ui_request_sent", "ui_request_dispatched", "plugin_progress", "ui_progress_rejected", "ui_ack_received", "ui_ack_validated", "ui_ack_rejected", "ui_ack_timeout", "ui_ack_confirmation_dispatched", "ui_ack_confirmation_dispatch_failed", "ui_late_progress", "ui_late_ack_received", "ui_late_ack_rejected", "native_readback_started", "native_readback_received", "native_readback_failed", "native_readback_validated", "checkpoint_save_started", "checkpoint_confirmed"]).optional(),
   nativeStage: z.string().regex(/^[a-z][a-z0-9_.-]{0,48}$/u).optional(),
@@ -326,6 +328,10 @@ export const UniversalDesignTraceEventSchema = z.object({
   nodeCount: z.number().int().nonnegative().max(500).optional(),
   qaFindingCodes: z.array(z.string().regex(/^[a-z0-9_-]{1,80}$/u)).max(8).optional(),
   qaCoverage: z.enum(["complete", "incomplete"]).optional(),
+  compilerVersion: z.string().regex(/^[a-z0-9/-]{1,60}$/u).optional(),
+  compilerDigest: z.string().regex(/^semc1-[a-f0-9]{16}$/u).optional(),
+  semanticBlockCount: z.number().int().min(0).max(24).optional(),
+  semanticDiagnostics: z.array(z.object({ phase: z.enum(["SEMANTIC_INVALID", "COMPILER_UNSUPPORTED", "COMPILER_LAYOUT_INVALID"]), code: z.string().regex(/^[a-z0-9_-]{1,80}$/u), path: z.string().max(160) }).strict()).max(8).optional(),
   code: z.string().regex(/^[A-Za-z0-9_.:-]{1,100}$/u).optional(),
   cancellationOrigin: z.enum(CHAT_ABORT_ORIGINS).optional(),
 }).strict();
@@ -432,6 +438,10 @@ export const UniversalScreenCheckpointSchema = z
     schemaFeedback: z.string().max(500).optional(),
     repairDispatches: z.number().int().min(0).max(3).default(0),
     program: DesignProgramV1Schema.optional(),
+    semanticSpec: SemanticScreenSpecV1Schema.optional(),
+    compilerVersion: z.literal("semantic-screen-compiler/v1").optional(),
+    compilerDigest: z.string().regex(/^semc1-[a-f0-9]{16}$/u).optional(),
+    semanticBlockCount: z.number().int().min(1).max(24).optional(),
     fingerprint: z.string().regex(/^dpv1-[a-f0-9]{16}$/u).optional(),
     rootRef: z.string().regex(/^[A-Za-z][A-Za-z0-9._-]{0,79}$/u).optional(),
     nativeRootNodeId: z.string().min(1).max(100).optional(),

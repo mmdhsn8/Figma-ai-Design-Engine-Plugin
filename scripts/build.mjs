@@ -9,11 +9,21 @@ const vite = resolve(root, "node_modules/vite/bin/vite.js");
 const dist = resolve(root, "dist");
 
 const pr1NativeSmokeEnabled = process.argv.includes("--pr1-native-smoke");
+const pr2SemanticCompilerEnabled = process.argv.includes("--pr2-semantic-compiler");
+const pr2SemanticCompilerBuildMarker = pr2SemanticCompilerEnabled
+  ? "semantic-screen-compiler/v1"
+  : "";
 const viteEnv = {
   ...process.env,
-  VITE_FW7_BUILD_ID: computeBuildIdentity(root),
-  VITE_FW7_DIAGNOSTICS: pr1NativeSmokeEnabled ? "fw7-diagnostics-v1" : process.env.VITE_FW7_DIAGNOSTICS ?? "",
+  VITE_FW7_BUILD_ID: computeBuildIdentity(root, {
+    ...process.env,
+    VITE_PR2_SEMANTIC_COMPILER: pr2SemanticCompilerBuildMarker,
+  }),
+  VITE_FW7_DIAGNOSTICS: pr1NativeSmokeEnabled
+    ? "fw7-diagnostics-v1"
+    : (process.env.VITE_FW7_DIAGNOSTICS ?? ""),
   VITE_PR1_NATIVE_SMOKE: pr1NativeSmokeEnabled ? "pr1-native-smoke-v1" : "",
+  VITE_PR2_SEMANTIC_COMPILER: pr2SemanticCompilerBuildMarker,
 };
 
 function runVite(config) {
@@ -57,4 +67,6 @@ const html = `<!doctype html>
 `;
 await writeFile(resolve(dist, "ui.html"), html, "utf8");
 await runVite("vite.plugin.config.ts");
-console.log(`Built dist/ui.html and dist/plugin.js (${viteEnv.VITE_FW7_BUILD_ID}${pr1NativeSmokeEnabled ? ", PR1 native smoke enabled, FW7 diagnostics enabled" : ""}).`);
+console.log(
+  `Built dist/ui.html and dist/plugin.js (${viteEnv.VITE_FW7_BUILD_ID}${pr1NativeSmokeEnabled ? ", PR1 native smoke enabled, FW7 diagnostics enabled" : ""}${pr2SemanticCompilerEnabled ? ", PR2 semantic compiler enabled for newly created Universal tasks" : ""}).`,
+);

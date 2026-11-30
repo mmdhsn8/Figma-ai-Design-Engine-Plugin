@@ -3,6 +3,8 @@ export const FW7_DIAGNOSTICS_ENABLED = import.meta.env.VITE_FW7_DIAGNOSTICS === 
 export const FW7_BUILD_ID = import.meta.env.VITE_FW7_BUILD_ID || "source-unknown";
 export const PR1_NATIVE_SMOKE_VERSION = "pr1-native-smoke-v1" as const;
 export const PR1_NATIVE_SMOKE_ENABLED = import.meta.env.VITE_PR1_NATIVE_SMOKE === PR1_NATIVE_SMOKE_VERSION;
+export const PR2_SEMANTIC_COMPILER_VERSION = "semantic-screen-compiler/v1" as const;
+export const PR2_SEMANTIC_COMPILER_ENABLED = import.meta.env.VITE_PR2_SEMANTIC_COMPILER === PR2_SEMANTIC_COMPILER_VERSION;
 
 const flag = (name: string, enabledValue: string): boolean | null => {
   const value = import.meta.env[name];
@@ -20,4 +22,5 @@ export const FW7_FEATURE_FLAGS = {
     ["review", "review+bounded-repair"].includes(import.meta.env.VITE_FW5_VISUAL_QA_MODE ?? ""),
   fw7: FW7_DIAGNOSTICS_ENABLED,
   pr1NativeSmoke: PR1_NATIVE_SMOKE_ENABLED,
+  pr2SemanticCompiler: PR2_SEMANTIC_COMPILER_ENABLED,
 } as const;

@@ -475,6 +475,8 @@ export const ChatTaskSchema = z
       .optional(),
     intent: z.enum(["create", "edit", "inspect", "explain", "continue"]).optional(),
     executionRoute: z.enum(["legacy", "universal-design-v1"]).optional(),
+    // Pinned when a new Universal task starts. Missing/legacy values preserve old checkpoint behavior.
+    semanticCompilerMode: z.enum(["legacy-v1", "semantic-v1"]).optional(),
     pr1NativeSmoke: z.object({
       version: z.literal(PR1_NATIVE_SMOKE_VERSION),
       fixture: z.enum(["minimal", "persian-dashboard"]),
@@ -1130,6 +1132,7 @@ export function chatTaskSafeDiagnostic(task: ChatTask): Record<string, unknown> 
       : {}),
     taskId: task.id,
     executionRoute: task.executionRoute ?? "legacy",
+    ...(task.semanticCompilerMode ? { semanticCompilerMode: task.semanticCompilerMode } : {}),
     ...(task.pr1NativeSmoke ? {
       nativeSmoke: {
         version: task.pr1NativeSmoke.version,
@@ -1180,12 +1183,16 @@ export function chatTaskSafeDiagnostic(task: ChatTask): Record<string, unknown> 
             persistenceMs: task.universalMetrics.persistenceMs,
             readbackRoundTripMs: task.universalMetrics.readbackRoundTripMs,
             traceEvents: task.universalMetrics.traceEvents,
-            screenStatus: (task.universalScreens ?? []).map(({ screenId, status, nativeNodeCount, verifiedNodeCount, errorCode, composeAttempts }) => ({
+            screenStatus: (task.universalScreens ?? []).map(({ screenId, status, nativeNodeCount, verifiedNodeCount, errorCode, composeAttempts, compilerVersion, compilerDigest, semanticBlockCount, findings }) => ({
               screenId,
               status,
               ...(nativeNodeCount !== undefined ? { nativeNodeCount } : {}),
               ...(verifiedNodeCount !== undefined ? { verifiedNodeCount } : {}),
               ...(errorCode ? { errorCode } : {}),
+              ...(compilerVersion ? { compilerVersion } : {}),
+              ...(compilerDigest ? { compilerDigest } : {}),
+              ...(semanticBlockCount !== undefined ? { semanticBlockCount } : {}),
+              ...(findings?.length ? { semanticDiagnostics: findings.slice(0, 8).map(({ code, path }) => ({ code, path })) } : {}),
               composeAttempts,
             })),
           },

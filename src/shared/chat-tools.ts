@@ -10,6 +10,7 @@ import { ProjectPlanDraftSchema } from "./universal-design.js";
 import { ProjectVisualLanguageV1Schema } from "./design-composition.js";
 import { utf8Bytes } from "./generation-limits.js";
 import { boundedContextShape, CONTEXT_PRECEDENCE, EDIT_CONTEXT_PREFIX, PlannerDesignContextSchema, contextFits } from "./design-context.js";
+import { SEMANTIC_SCREEN_LIMITS, SEMANTIC_SCREEN_SPEC_VERSION, SemanticScreenSpecV1Schema } from "./semantic-screen.js";
 
 export const CHAT_TOOL_NAMES = [
   "classify_canvas_intent",
@@ -28,6 +29,8 @@ export const CHAT_TOOL_NAMES = [
   "plan_universal_project",
   "compose_design_program",
   "repair_design_program",
+  "compose_semantic_screen_v1",
+  "repair_semantic_screen_v1",
 ] as const;
 
 export const CHAT_LIFECYCLE_STATES = [
@@ -43,6 +46,8 @@ export const CHAT_LIFECYCLE_STATES = [
   "UNIVERSAL_PLANNING",
   "UNIVERSAL_COMPOSING",
   "UNIVERSAL_REPAIR",
+  "UNIVERSAL_SEMANTIC_COMPOSING",
+  "UNIVERSAL_SEMANTIC_REPAIR",
   "UNIVERSAL_CLASSIFY",
   "CONVERSATION",
 ] as const;
@@ -316,6 +321,26 @@ export const RepairDesignProgramActionSchema = z
       context.addIssue({ code: "custom", path: ["program", "screens", 0, "id"], message: "Repair only the requested planned screen ID." });
   });
 
+const semanticScreenActionFields = {
+  screenId: z.string().regex(/^screen-(?:0[1-9]|10)$/u),
+  spec: SemanticScreenSpecV1Schema,
+};
+export const ComposeSemanticScreenActionSchema = z.object({
+  tool: z.literal("compose_semantic_screen_v1"),
+  ...semanticScreenActionFields,
+}).strict().superRefine((action, context) => {
+  if (action.spec.screenId !== action.screenId)
+    context.addIssue({ code: "custom", path: ["spec", "screenId"], message: "Compose exactly the requested stable screen ID." });
+});
+
+export const RepairSemanticScreenActionSchema = z.object({
+  tool: z.literal("repair_semantic_screen_v1"),
+  ...semanticScreenActionFields,
+}).strict().superRefine((action, context) => {
+  if (action.spec.screenId !== action.screenId)
+    context.addIssue({ code: "custom", path: ["spec", "screenId"], message: "Repair exactly the requested stable screen ID." });
+});
+
 // Phase 6 checkpoints written before the repair contract was corrected may contain
 // a diagnostics echo. This shape is accepted only when restoring those saved calls;
 // the live provider schema below intentionally does not expose it.
@@ -344,6 +369,8 @@ const liveChatActionSchema = z.union([
   PlanUniversalProjectActionSchema,
   ComposeDesignProgramActionSchema,
   RepairDesignProgramActionSchema,
+  ComposeSemanticScreenActionSchema,
+  RepairSemanticScreenActionSchema,
 ]);
 const persistedChatActionSchema = z.union([
   FigmaToolActionSchema,
@@ -353,6 +380,8 @@ const persistedChatActionSchema = z.union([
   PlanUniversalProjectActionSchema,
   ComposeDesignProgramActionSchema,
   RepairDesignProgramActionSchema,
+  ComposeSemanticScreenActionSchema,
+  RepairSemanticScreenActionSchema,
   LegacyPendingRepairDesignProgramActionSchema,
 ]);
 function chatFunctionCallEnvelope<TAction extends z.ZodTypeAny>(action: TAction) {
@@ -388,12 +417,16 @@ export const UNIVERSAL_CONTEXT_PREFIX = {
   plan: "UNIVERSAL_DESIGN_PLAN_V1\n",
   compose: "UNIVERSAL_DESIGN_COMPOSE_V1\n",
   repair: "UNIVERSAL_DESIGN_REPAIR_V1\n",
+  semanticCompose: "UNIVERSAL_SEMANTIC_COMPOSE_V1\n",
+  semanticRepair: "UNIVERSAL_SEMANTIC_REPAIR_V1\n",
 } as const;
 
 const universalContextByLifecycle: Partial<Record<ChatLifecycleState, string>> = {
   UNIVERSAL_PLANNING: UNIVERSAL_CONTEXT_PREFIX.plan,
   UNIVERSAL_COMPOSING: UNIVERSAL_CONTEXT_PREFIX.compose,
   UNIVERSAL_REPAIR: UNIVERSAL_CONTEXT_PREFIX.repair,
+  UNIVERSAL_SEMANTIC_COMPOSING: UNIVERSAL_CONTEXT_PREFIX.semanticCompose,
+  UNIVERSAL_SEMANTIC_REPAIR: UNIVERSAL_CONTEXT_PREFIX.semanticRepair,
 };
 const UniversalContextItemSchema = z.object({
   role: z.literal("user"),
@@ -499,6 +532,10 @@ export const UNIVERSAL_PLAN_RESPONSE_CONTRACT =
   `Contract ${UNIVERSAL_MODEL_CONTRACT_VERSION}: return exactly one plan_universal_project call. Its arguments are ProjectPlanDraftV1 fields with a required top-level visualLanguageV1; do not include final runtime fields such as version, taskId or projectId.`;
 export const UNIVERSAL_COMPOSE_RESPONSE_CONTRACT =
   `Contract ${UNIVERSAL_MODEL_CONTRACT_VERSION}: return exactly one compose_design_program call with only screenId and program. program must be one complete UniversalDesignProgramV1 whose screens array contains exactly one item matching screenId. Never include sibling planned screens in this call.`;
+export const SEMANTIC_SCREEN_RESPONSE_CONTRACT =
+  `Contract ${UNIVERSAL_MODEL_CONTRACT_VERSION} with SemanticScreenSpecV1 version ${SEMANTIC_SCREEN_SPEC_VERSION}: return exactly one compose_semantic_screen_v1 call with only screenId and spec. The spec describes exactly one semantic screen with the same screenId. Return meaning, copy, priorities and semantic blocks only; never return native nodes, coordinates, Figma IDs, renderer properties, findings, or sibling screens.`;
+export const SEMANTIC_SCREEN_REPAIR_RESPONSE_CONTRACT =
+  `Contract ${UNIVERSAL_MODEL_CONTRACT_VERSION} with SemanticScreenSpecV1 version ${SEMANTIC_SCREEN_SPEC_VERSION}: return exactly one repair_semantic_screen_v1 call with only screenId and a complete semantic spec for that same screen. Preserve the saved project identity and plan; use controller findings only as read-only guidance. Do not return native nodes, renderer properties, findings, execution metadata, or other screens.`;
 
 const descriptions: Record<ChatToolName, string> = {
   classify_canvas_intent:
@@ -531,6 +568,10 @@ const descriptions: Record<ChatToolName, string> = {
     `${UNIVERSAL_COMPOSE_RESPONSE_CONTRACT} Match the supplied stable screen ID, viewport, language, direction, variation seed and pinned revisions. Every node, including descendants and component roots, needs separate width and height objects such as {"mode":"fixed","value":120}. Modes are fixed, hug, and fill. The viewport width and height remain numbers. Map every planned region to a unique editable container. For repeated fixed-size elements, optionally declare local masters in componentsV1 and reference their IDs from fixed-size instance nodes. Repeat reused master definitions exactly. Masters cannot contain images or other instances. Use only authorized Brand Kit asset IDs and declare their provenance. No URLs, executable code, unrequested screens or guessed document refs.`,
   repair_design_program:
     `${UNIVERSAL_REPAIR_RESPONSE_CONTRACT} Use only pinned Brand Kit assets from supplied context, and do not add tools, external assets or executable content.`,
+  compose_semantic_screen_v1:
+    `${SEMANTIC_SCREEN_RESPONSE_CONTRACT} Produce realistic domain-specific content and a coherent reading order. Use the supplied screen plan and project visual language. Select an adaptable layout family and semantic composition; the local deterministic compiler resolves native size, wrapping, RTL order, spacing, colors and Auto Layout. Image slots must be explicitly labeled. Sample facts must remain illustrative when the project plan requests sample content.`,
+  repair_semantic_screen_v1:
+    `${SEMANTIC_SCREEN_REPAIR_RESPONSE_CONTRACT} Make only a semantic change that addresses the bounded controller findings. Keep required content and copy complete.`,
 };
 
 /** The same phase contract schemas drive provider JSON Schema and runtime parsing. */
@@ -560,6 +601,18 @@ export const UNIVERSAL_MODEL_CONTRACTS = Object.freeze({
     actionSchema: RepairDesignProgramActionSchema,
     responseContract: UNIVERSAL_REPAIR_RESPONSE_CONTRACT,
   }),
+  semanticComposition: Object.freeze({
+    lifecycle: "UNIVERSAL_SEMANTIC_COMPOSING" as const,
+    toolName: "compose_semantic_screen_v1" as const,
+    actionSchema: ComposeSemanticScreenActionSchema,
+    responseContract: SEMANTIC_SCREEN_RESPONSE_CONTRACT,
+  }),
+  semanticRepair: Object.freeze({
+    lifecycle: "UNIVERSAL_SEMANTIC_REPAIR" as const,
+    toolName: "repair_semantic_screen_v1" as const,
+    actionSchema: RepairSemanticScreenActionSchema,
+    responseContract: SEMANTIC_SCREEN_REPAIR_RESPONSE_CONTRACT,
+  }),
 });
 
 export function universalModelContractForLifecycle(lifecycle: ChatLifecycleState) {
@@ -567,6 +620,8 @@ export function universalModelContractForLifecycle(lifecycle: ChatLifecycleState
   if (lifecycle === UNIVERSAL_MODEL_CONTRACTS.planning.lifecycle) return UNIVERSAL_MODEL_CONTRACTS.planning;
   if (lifecycle === UNIVERSAL_MODEL_CONTRACTS.composition.lifecycle) return UNIVERSAL_MODEL_CONTRACTS.composition;
   if (lifecycle === UNIVERSAL_MODEL_CONTRACTS.repair.lifecycle) return UNIVERSAL_MODEL_CONTRACTS.repair;
+  if (lifecycle === UNIVERSAL_MODEL_CONTRACTS.semanticComposition.lifecycle) return UNIVERSAL_MODEL_CONTRACTS.semanticComposition;
+  if (lifecycle === UNIVERSAL_MODEL_CONTRACTS.semanticRepair.lifecycle) return UNIVERSAL_MODEL_CONTRACTS.semanticRepair;
   return undefined;
 }
 
@@ -577,6 +632,8 @@ function actionSchema(name: ChatToolName): z.ZodType {
   if (name === UNIVERSAL_MODEL_CONTRACTS.planning.toolName) return UNIVERSAL_MODEL_CONTRACTS.planning.actionSchema;
   if (name === UNIVERSAL_MODEL_CONTRACTS.composition.toolName) return UNIVERSAL_MODEL_CONTRACTS.composition.actionSchema;
   if (name === UNIVERSAL_MODEL_CONTRACTS.repair.toolName) return UNIVERSAL_MODEL_CONTRACTS.repair.actionSchema;
+  if (name === UNIVERSAL_MODEL_CONTRACTS.semanticComposition.toolName) return UNIVERSAL_MODEL_CONTRACTS.semanticComposition.actionSchema;
+  if (name === UNIVERSAL_MODEL_CONTRACTS.semanticRepair.toolName) return UNIVERSAL_MODEL_CONTRACTS.semanticRepair.actionSchema;
   const schema = FigmaToolActionSchema.options.find((option) => option.shape.tool.value === name);
   if (!schema) throw new Error(`Missing action schema for ${name}.`);
   return schema;
@@ -667,6 +724,10 @@ export function chatFunctionToolsForState(state: ChatLifecycleState) {
                 ? ["compose_design_program"]
                 : state === "UNIVERSAL_REPAIR"
                   ? ["repair_design_program"]
+              : state === "UNIVERSAL_SEMANTIC_COMPOSING"
+                ? ["compose_semantic_screen_v1"]
+              : state === "UNIVERSAL_SEMANTIC_REPAIR"
+                ? ["repair_semantic_screen_v1"]
                   : state === "UNIVERSAL_CLASSIFY"
                     ? ["classify_canvas_intent"]
             : state === "EXECUTING_STAGE"
@@ -677,7 +738,9 @@ export function chatFunctionToolsForState(state: ChatLifecycleState) {
                     name !== "get_document_context" &&
                     name !== "plan_universal_project" &&
                     name !== "compose_design_program" &&
-                    name !== "repair_design_program",
+                    name !== "repair_design_program" &&
+                    name !== "compose_semantic_screen_v1" &&
+                    name !== "repair_semantic_screen_v1",
                 )
               : state === "PLAN_SAVED" || state === "STAGE_COMPLETED"
                 ? CHAT_TOOL_NAMES.filter(
@@ -688,7 +751,9 @@ export function chatFunctionToolsForState(state: ChatLifecycleState) {
                       name !== "complete_canvas_stage" &&
                       name !== "plan_universal_project" &&
                       name !== "compose_design_program" &&
-                      name !== "repair_design_program",
+                      name !== "repair_design_program" &&
+                      name !== "compose_semantic_screen_v1" &&
+                      name !== "repair_semantic_screen_v1",
                   )
                 : state === "VERIFYING_STAGE"
                   ? ["inspect_nodes", "get_operation_status", "set_auto_layout", "set_properties"]
@@ -725,12 +790,16 @@ const UniversalContractLifecycleSchema = z.enum([
   "UNIVERSAL_PLANNING",
   "UNIVERSAL_COMPOSING",
   "UNIVERSAL_REPAIR",
+  "UNIVERSAL_SEMANTIC_COMPOSING",
+  "UNIVERSAL_SEMANTIC_REPAIR",
 ]);
 const UniversalExpectedToolSchema = z.enum([
   "classify_canvas_intent",
   "plan_universal_project",
   "compose_design_program",
   "repair_design_program",
+  "compose_semantic_screen_v1",
+  "repair_semantic_screen_v1",
 ]);
 export const UniversalProviderEvidenceSchema = z.object({
   evidenceVersion: z.literal(1),
@@ -745,6 +814,8 @@ export const UniversalProviderEvidenceSchema = z.object({
     argumentKeyCount: z.number().int().min(0).max(128).optional(),
     programScreenCount: z.number().int().min(0).max(1_000).optional(),
     screenIds: z.array(z.string().regex(/^screen-(?:0[1-9]|10)$/u)).max(10).optional(),
+    semanticBlockCount: z.number().int().min(0).max(SEMANTIC_SCREEN_LIMITS.blocks).optional(),
+    semanticScreenId: z.string().regex(/^screen-(?:0[1-9]|10)$/u).optional(),
   }).strict()).max(10),
   issues: z.array(z.object({
     stage: ChatFunctionCallValidationIssueSchema.shape.stage,
@@ -784,6 +855,8 @@ export function captureUniversalProviderEvidence(
     const argument = isRecord(args) ? args : undefined;
     const program = argument && isRecord(argument.program) ? argument.program : undefined;
     const screens = program && Array.isArray(program.screens) ? program.screens : undefined;
+    const spec = argument && isRecord(argument.spec) ? argument.spec : undefined;
+    const semanticBlocks = spec && Array.isArray(spec.blocks) ? spec.blocks : undefined;
     const screenIds = screens?.flatMap((screen) =>
       isRecord(screen) && typeof screen.id === "string" && /^screen-(?:0[1-9]|10)$/u.test(screen.id)
         ? [screen.id]
@@ -795,6 +868,8 @@ export function captureUniversalProviderEvidence(
       ...(argument ? { argumentKeyCount: Math.min(Object.keys(argument).length, 128) } : {}),
       ...(screens ? { programScreenCount: Math.min(screens.length, 1_000) } : {}),
       ...(screenIds?.length ? { screenIds: screenIds.slice(0, 10) } : {}),
+      ...(semanticBlocks ? { semanticBlockCount: Math.min(semanticBlocks.length, SEMANTIC_SCREEN_LIMITS.blocks) } : {}),
+      ...(spec && typeof spec.screenId === "string" && /^screen-(?:0[1-9]|10)$/u.test(spec.screenId) ? { semanticScreenId: spec.screenId } : {}),
     }];
   }).slice(0, 10);
   const actualTools = [...new Set(observedCalls.map(({ tool }) => tool ?? "unknown"))].slice(0, 10);

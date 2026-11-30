@@ -3,9 +3,10 @@ import { ChatTaskSchema, chatTaskRetryLabel, chatTaskSafeDiagnostic, type ChatTa
 import { checkpointJson, checkpointRevision, decodeChatTaskStorageMessage } from "../src/shared/chat-checkpoint-wire";
 import { CHAT_FUNCTION_TOOLS, ChatFunctionCallSchema, ChatFunctionCallValidationError, ChatInputItemSchema, PersistedChatFunctionCallSchema, UNIVERSAL_MODEL_CONTRACT_VERSION, UNIVERSAL_REPAIR_RESPONSE_CONTRACT, parseResponsesFunctionCalls, parseUniversalProviderResponse, validateChatRequestInput, type ChatInputItem, type ChatLifecycleState } from "../src/shared/chat-tools";
 import { parseChatGenerationIntent, isClearCreateRequest } from "../src/shared/chat-generation";
-import { normalizeDesignProgramLayout, UniversalDesignProgramV1Schema, parseDesignProgram, type DesignProgramNode, type DesignProgramV1 } from "../src/shared/design-program";
+import { fingerprintDesignProgram, normalizeDesignProgramLayout, UniversalDesignProgramV1Schema, parseDesignProgram, type DesignProgramNode, type DesignProgramV1 } from "../src/shared/design-program";
 import { compositionVariationSeed, createDefaultVisualLanguage, type ProjectVisualLanguageV1 } from "../src/shared/design-composition";
 import { ProjectPlanDraftSchema, parseProjectPlanDraft } from "../src/shared/universal-design";
+import { SEMANTIC_SCREEN_COMPILER_VERSION } from "../src/shared/semantic-screen.js";
 import { compileDesignProgram } from "../src/shared/design-program-adapter";
 import { auditDesignProgramContrast, normalizeDesignProgramContrast } from "../src/shared/design-program-quality";
 import { runChatTask } from "../src/ui/chat-task";
@@ -32,6 +33,7 @@ import {
   migrateExperimentalEngineFlag,
   resolveDesignEnginePreference,
 } from "../src/shared/design-engine-preference";
+import { semanticScreenGalleryFixture } from "./fixtures/semantic-screen-gallery.js";
 
 type Case = {
   name: string;
@@ -344,7 +346,9 @@ function modelTurn(name: string, argumentsValue: unknown, index: number): Author
   const lifecycle = name === "classify_canvas_intent" ? "UNIVERSAL_CLASSIFY"
     : name === "plan_universal_project" ? "UNIVERSAL_PLANNING"
     : name === "compose_design_program" ? "UNIVERSAL_COMPOSING"
-      : name === "repair_design_program" ? "UNIVERSAL_REPAIR" : undefined;
+      : name === "repair_design_program" ? "UNIVERSAL_REPAIR"
+        : name === "compose_semantic_screen_v1" ? "UNIVERSAL_SEMANTIC_COMPOSING"
+          : name === "repair_semantic_screen_v1" ? "UNIVERSAL_SEMANTIC_REPAIR" : undefined;
   if (lifecycle) {
     const parsed = parseUniversalProviderResponse([functionCall], lifecycle);
     if (parsed.kind === "tool_validation") return parsed;
@@ -434,8 +438,10 @@ function makeHarness(input: Case, options: {
   providerDelayMs?: number;
   providerDelayForScreen?: (screenId: string) => number;
   maxConcurrentModelCalls?: 1 | 2;
+  semanticMode?: boolean;
 } = {}) {
   const task = taskFor(input);
+  if (options.semanticMode) task.semanticCompilerMode = "semantic-v1";
   const stopController = new AbortController();
   if (options.brandKit) task.brandKit = options.brandKit;
   const mock = createMockApi({ simulateFill: true });
@@ -506,7 +512,7 @@ function makeHarness(input: Case, options: {
     const index = ++providerCall;
     const requestItem = [...items].reverse().find((item) => "role" in item && item.role === "user");
     const request = requestItem && "content" in requestItem ? requestItem.content : "";
-    const payloadText = request.includes("UNIVERSAL_DESIGN_") ? request.split("\n", 2)[1] ?? "{}" : "{}";
+    const payloadText = request.startsWith("UNIVERSAL_") ? request.split("\n", 2)[1] ?? "{}" : "{}";
     const payload = JSON.parse(payloadText) as { context?: { currentScreen?: { screenId?: string } } };
     const requestedScreenId = payload.context?.currentScreen?.screenId;
     const delayMs = requestedScreenId && options.providerDelayForScreen
@@ -524,6 +530,15 @@ function makeHarness(input: Case, options: {
       const draft = draftFor(input, options.sparseConfirmation ? 1 : 3, options.planLanguage);
       if (options.longPlanRegion) draft.screens[0]!.regions[0]!.content = "Product assortment, accessible price labels, a concise explanation of key product differences, and clear availability information for shoppers.";
       return modelTurn("plan_universal_project", draft, index);
+    }
+    if (lifecycle === "UNIVERSAL_SEMANTIC_COMPOSING") {
+      const screenId = payload.context?.currentScreen?.screenId;
+      if (!screenId) throw new Error("The semantic compose fixture did not receive a stable screen identity.");
+      modelCompletionScreenIds.push(screenId);
+      const domain = input.tags.some((tag) => /health|appointment/iu.test(tag)) ? "healthcare"
+        : input.tags.some((tag) => /commerce|apparel|shop/iu.test(tag)) ? "apparel" : "residential";
+      const { spec } = semanticScreenGalleryFixture(domain, input.platform, input.locale);
+      return modelTurn("compose_semantic_screen_v1", { screenId, spec: { ...spec, screenId } }, index);
     }
     if (lifecycle === "UNIVERSAL_COMPOSING") {
       const screenId = payload.context?.currentScreen?.screenId;
@@ -736,6 +751,46 @@ function onlineShopCase(brief = "create 2 screen for online shop", locale: Case[
 }
 
 describe("universal design Chat route", () => {
+  it("pins semantic mode and hands its saved compilation to the existing renderer boundary", async () => {
+    const h = makeHarness(residentialDashboard, { semanticMode: true });
+    expect(ChatTaskSchema.parse(structuredClone(h.task)).semanticCompilerMode).toBe("semantic-v1");
+    const dispatched: DesignProgramV1[] = [];
+    h.deps.renderProgram.mockImplementation(async (program, requestId) => {
+      dispatched.push(structuredClone(program));
+      return {
+        type: "design-program-render-result", requestId, taskId: h.task.id, success: false,
+        errorCode: "offline_native_boundary_blocked", screenId: program.screens[0]!.id,
+        nativeRootNodeId: undefined, nativeBatchId: undefined, attachedNodeCount: undefined,
+        programFingerprint: fingerprintDesignProgram(program),
+        findings: [{ code: "offline_native_boundary_blocked", path: "renderer", message: "The offline task test stops before native mutation.", severity: "error" }],
+      };
+    });
+    await expect(runChatTask(h.task, h.deps)).rejects.toMatchObject({ code: "offline_native_boundary_blocked" });
+
+    const screen = h.task.universalScreens?.[0];
+    expect(h.task.status).toBe("failed");
+    expect(h.task.universalManifest?.semanticCompiler).toEqual({
+      mode: "semantic-v1", specVersion: 1, compilerVersion: SEMANTIC_SCREEN_COMPILER_VERSION,
+    });
+    expect(screen).toMatchObject({
+      semanticSpec: { screenId: "screen-01" },
+      compilerVersion: SEMANTIC_SCREEN_COMPILER_VERSION,
+      compilerDigest: expect.stringMatching(/^semc1-[a-f0-9]{16}$/u),
+      semanticBlockCount: 5,
+    });
+    expect(h.lifecycles).toContain("UNIVERSAL_SEMANTIC_COMPOSING");
+    expect(h.lifecycles).not.toContain("UNIVERSAL_COMPOSING");
+    expect(h.modelCompletionScreenIds).toEqual(["screen-01"]);
+    expect(h.deps.renderProgram).toHaveBeenCalledTimes(1);
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]).toEqual(screen?.program);
+    expect(parseDesignProgram(screen?.program).success).toBe(true);
+    const persisted = ChatTaskSchema.parse(structuredClone(h.checkpoints.at(-1)!));
+    expect(persisted.semanticCompilerMode).toBe("semantic-v1");
+    expect(persisted.universalScreens?.[0]?.compilerDigest).toBe(screen?.compilerDigest);
+    expect(h.mock.page.children).toHaveLength(0);
+  });
+
   it("gives the composer the exact nested dimension paths before retrying a rejected screen", async () => {
     const input = onlineShopCase("Create 2 screens for a lifestyle app in Figma.");
     const h = makeHarness(input, { maxConcurrentModelCalls: 1 });

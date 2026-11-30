@@ -42,9 +42,9 @@ type CheckpointDecodeResult = { success: true; data: CheckpointMessage } | {
 const diagnosticFields = new Set([
   "type", "requestId", "documentId", "chatId", "task", "taskJson", "id", "confirm",
   "revision", "hash", "bytes", "version", "status", "lifecycle", "projectPlan",
-  "projectPlanFingerprint", "universalManifest", "universalScreens", "universalMetrics",
+  "projectPlanFingerprint", "semanticCompilerMode", "universalManifest", "universalScreens", "universalMetrics",
   "traceEvents", "fingerprint", "platform", "viewport", "preset", "width", "height",
-  "screens", "screenId", "stages", "program", "pending", "recent", "root", "children",
+  "screens", "screenId", "stages", "program", "semanticSpec", "compilerVersion", "compilerDigest", "semanticBlockCount", "findings", "pending", "recent", "root", "children",
   "action", "functionCall", "arguments", "brandKit", "designSkills", "visualLanguageV1",
 ]);
 

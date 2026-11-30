@@ -46,7 +46,7 @@ import { chatHistoryBridge, chatTaskBridge } from "./chat-task-bridge";
 import { PR1_NATIVE_SMOKE_PREFLIGHT_BUDGET_MS, pr1NativeSmokePreflightBridge, readDesignContextBridge, renderDesignProgramBridge, taskContextRequest } from "./design-program-bridge";
 import { FW2_ENABLED } from "../shared/design-context-feature";
 import { FW5_VISUAL_QA_ENABLED, FW5_VISUAL_REVIEW_MODE } from "../shared/fw5-visual-qa-feature";
-import { FW7_BUILD_ID, PR1_NATIVE_SMOKE_ENABLED, PR1_NATIVE_SMOKE_VERSION } from "../shared/fw7-feature";
+import { FW7_BUILD_ID, PR1_NATIVE_SMOKE_ENABLED, PR1_NATIVE_SMOKE_VERSION, PR2_SEMANTIC_COMPILER_ENABLED } from "../shared/fw7-feature";
 import { pr1NativeSmokeExpectedStructure, pr1NativeSmokeRequiresFontReadiness, type Pr1NativeSmokeFixtureId } from "../shared/pr1-native-smoke-fixtures";
 import { createPr1NativeSmokeTask } from "./pr1-native-smoke";
 import { designEnginePreferenceBridge } from "./design-engine-preference-bridge";
@@ -2526,6 +2526,9 @@ export default function App({ initialView = "home" }: { initialView?: PluginView
           prompt: text,
           model: selectedCompanionModel,
           executionRoute: selectedRoute ?? "legacy",
+          ...(selectedRoute === "universal-design-v1"
+            ? { semanticCompilerMode: PR2_SEMANTIC_COMPILER_ENABLED ? "semantic-v1" as const : "legacy-v1" as const }
+            : {}),
           ...(boundedGenerationIntent ? { generationIntent: boundedGenerationIntent } : {}),
           ...(selectedBrand ? { brandKit: pinBrandKit(selectedBrand) } : {}),
           ...(skillSelection.skills.length ? { designSkills: skillSelection.skills } : {}),
