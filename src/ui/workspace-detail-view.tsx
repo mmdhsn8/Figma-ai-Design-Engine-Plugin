@@ -257,6 +257,12 @@ export function WorkspaceDetailView({
   onStop = () => undefined,
   onResume = () => undefined,
   onNavigate,
+  pr1NativeSmokeEnabled = false,
+  pr1NativeSmokeBusy = false,
+  pr1MinimalVerified = false,
+  pr1NativeSmokeMessage = "",
+  pr1NativeSmokeTarget,
+  onStartPr1NativeSmoke = () => undefined,
 }: {
   view: PluginView;
   task: ChatTask | null;
@@ -265,6 +271,12 @@ export function WorkspaceDetailView({
   onStop?: () => void;
   onResume?: () => void;
   onNavigate: (view: PluginView) => void;
+  pr1NativeSmokeEnabled?: boolean;
+  pr1NativeSmokeBusy?: boolean;
+  pr1MinimalVerified?: boolean;
+  pr1NativeSmokeMessage?: string;
+  pr1NativeSmokeTarget?: { documentTitle: string; pageName: string; documentId: string; pageId: string } | null;
+  onStartPr1NativeSmoke?: (fixture: "minimal" | "persian-dashboard") => void;
 }) {
   const unavailableView = unavailable[view];
   if (unavailableView) {
@@ -319,6 +331,33 @@ export function WorkspaceDetailView({
             : "Review stage lifecycle, native execution, verification, and safe recovery information.";
     return (
       <RouteShell title={title} eyebrow={eyebrow} description={description} onNavigate={onNavigate}>
+        {view === "activity" && pr1NativeSmokeEnabled ? (
+          <section className="route-card" aria-labelledby="pr1-native-smoke-title">
+            <h2 id="pr1-native-smoke-title">Developer test · Native Renderer Smoke Test</h2>
+            <p>
+              AI-free and provider-free. Each new run requires a fresh blank Chat and an explicit confirmation for the currently shown Figma document and page. The test adds one task-owned root and saves it through the existing Chat checkpoint and native renderer path.
+            </p>
+            {pr1NativeSmokeTarget ? (
+              <p role="status">
+                Current preflight target: <strong>{pr1NativeSmokeTarget.documentTitle}</strong> / {pr1NativeSmokeTarget.pageName}
+                <br />Document <code>{pr1NativeSmokeTarget.documentId}</code> · page <code>{pr1NativeSmokeTarget.pageId}</code>
+              </p>
+            ) : null}
+            <div className="button-row">
+              <button type="button" className="secondary-action" disabled={pr1NativeSmokeBusy} onClick={() => onStartPr1NativeSmoke("minimal")}>
+                Run minimal fixture
+              </button>
+              <button type="button" className="secondary-action" disabled={pr1NativeSmokeBusy || !pr1MinimalVerified} onClick={() => onStartPr1NativeSmoke("persian-dashboard")}>
+                Run Persian dashboard
+              </button>
+            </div>
+            <small>
+              {pr1MinimalVerified ? "Minimal fixture verified in this plugin session; run the dashboard on a different authorized blank page or file." : "The dashboard stays locked until the minimal fixture completes native readback and checkpoint confirmation."}
+              {" "}Use Resume for an interrupted smoke task; it reconciles the same task and root identity.
+            </small>
+            {pr1NativeSmokeMessage ? <p role="status">{pr1NativeSmokeMessage}</p> : null}
+          </section>
+        ) : null}
         {task ? (
           <>
             {task.designSkills?.length ? (

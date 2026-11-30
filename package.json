@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "companion": "node scripts/companion.mjs",
+    "build:pr1-native-smoke": "node scripts/build.mjs --pr1-native-smoke",
     "build:companion": "tsc -p tsconfig.companion.json",
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",

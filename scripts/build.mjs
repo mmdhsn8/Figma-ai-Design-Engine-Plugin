@@ -8,7 +8,13 @@ const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const vite = resolve(root, "node_modules/vite/bin/vite.js");
 const dist = resolve(root, "dist");
 
-const viteEnv = { ...process.env, VITE_FW7_BUILD_ID: computeBuildIdentity(root) };
+const pr1NativeSmokeEnabled = process.argv.includes("--pr1-native-smoke");
+const viteEnv = {
+  ...process.env,
+  VITE_FW7_BUILD_ID: computeBuildIdentity(root),
+  VITE_FW7_DIAGNOSTICS: pr1NativeSmokeEnabled ? "fw7-diagnostics-v1" : process.env.VITE_FW7_DIAGNOSTICS ?? "",
+  VITE_PR1_NATIVE_SMOKE: pr1NativeSmokeEnabled ? "pr1-native-smoke-v1" : "",
+};
 
 function runVite(config) {
   return new Promise((resolvePromise, reject) => {
@@ -51,4 +57,4 @@ const html = `<!doctype html>
 `;
 await writeFile(resolve(dist, "ui.html"), html, "utf8");
 await runVite("vite.plugin.config.ts");
-console.log(`Built dist/ui.html and dist/plugin.js (${viteEnv.VITE_FW7_BUILD_ID}).`);
+console.log(`Built dist/ui.html and dist/plugin.js (${viteEnv.VITE_FW7_BUILD_ID}${pr1NativeSmokeEnabled ? ", PR1 native smoke enabled, FW7 diagnostics enabled" : ""}).`);

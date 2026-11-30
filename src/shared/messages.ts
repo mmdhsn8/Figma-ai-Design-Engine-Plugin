@@ -267,7 +267,37 @@ const MultiScreenRenderResultSchema = z
   })
   .strict();
 
+export const Pr1NativeSmokePreflightPhaseSchema = z.enum(["protocol_probe", "eligibility", "font_readiness"]);
+export type Pr1NativeSmokePreflightPhase = z.infer<typeof Pr1NativeSmokePreflightPhaseSchema>;
+
+export const Pr1NativeSmokePreflightRequestSchema = z.object({
+  type: z.literal("pr1-native-smoke-preflight"),
+  phase: Pr1NativeSmokePreflightPhaseSchema,
+  requestId: z.string().regex(/^[A-Za-z0-9_-]{8,100}$/u),
+  uiBuildId: z.string().min(1).max(100),
+  expectedDocumentId: z.string().min(1).max(300).optional(),
+  expectedPageId: z.string().min(1).max(200).optional(),
+  fixture: z.enum(["minimal", "persian-dashboard"]).optional(),
+}).strict().superRefine((request, context) => {
+  const issue = (path: string, message: string) => context.addIssue({ code: "custom", path: [path], message });
+  if (request.phase === "protocol_probe" &&
+      (request.expectedDocumentId !== undefined || request.expectedPageId !== undefined || request.fixture !== undefined))
+    issue("phase", "The protocol probe must not carry document or fixture data.");
+  if (request.phase === "eligibility" &&
+      (!request.expectedDocumentId || request.expectedPageId !== undefined || request.fixture !== undefined))
+    issue("phase", "Eligibility requires only the UI's expected document identity.");
+  if (request.phase === "font_readiness" &&
+      (!request.expectedDocumentId || !request.expectedPageId || !request.fixture))
+    issue("phase", "Font readiness requires the fixed fixture and its eligible document/page identity.");
+});
+
+export type Pr1NativeSmokePreflightRequest =
+  | { type: "pr1-native-smoke-preflight"; phase: "protocol_probe"; requestId: string; uiBuildId: string }
+  | { type: "pr1-native-smoke-preflight"; phase: "eligibility"; requestId: string; uiBuildId: string; expectedDocumentId: string }
+  | { type: "pr1-native-smoke-preflight"; phase: "font_readiness"; requestId: string; uiBuildId: string; expectedDocumentId: string; expectedPageId: string; fixture: "minimal" | "persian-dashboard" };
+
 export const UIToPluginSchema = z.discriminatedUnion("type", [
+  Pr1NativeSmokePreflightRequestSchema,
   z.object({
     type: z.literal("plugin-runtime-handshake"),
     requestId: z.string().min(1).max(100),
@@ -313,6 +343,13 @@ export const UIToPluginSchema = z.discriminatedUnion("type", [
       uiBuildId: z.string().min(1).max(100).optional(),
       brandKit: PinnedBrandKitSchema.optional(),
       expectedRootNodeId: z.string().min(1).max(100).optional(),
+      pr1NativeSmokeAuthorization: z.object({
+        version: z.literal("pr1-native-smoke-v1"),
+        fixture: z.enum(["minimal", "persian-dashboard"]),
+        fixtureDigest: z.string().regex(/^pr1v1-[a-f0-9]{16}$/u),
+        expectedPageId: z.string().min(1).max(200),
+        disposableFileConfirmed: z.literal(true),
+      }).strict().optional(),
       contextTicket: ContextTicketSchema.optional(),
       program: DesignProgramV1Schema,
     })
@@ -537,7 +574,59 @@ export const NativeRenderAttachmentEvidenceSchema = z.object({
 });
 export type NativeRenderAttachmentEvidence = z.infer<typeof NativeRenderAttachmentEvidenceSchema>;
 
+export const Pr1NativeSmokePreflightResultSchema = z.object({
+  type: z.literal("pr1-native-smoke-preflight-result"),
+  phase: Pr1NativeSmokePreflightPhaseSchema,
+  requestId: z.string().regex(/^[A-Za-z0-9_-]{8,100}$/u),
+  uiBuildId: z.string().min(1).max(100),
+  pluginBuildId: z.string().min(1).max(100),
+  compatible: z.boolean(),
+  smokeEnabled: z.boolean(),
+  expectedDocumentId: z.string().min(1).max(300).optional(),
+  expectedPageId: z.string().min(1).max(200).optional(),
+  documentId: z.string().min(1).max(300).optional(),
+  documentTitle: z.string().max(160).optional(),
+  pageId: z.string().min(1).max(200).optional(),
+  pageName: z.string().max(160).optional(),
+  protectedDocument: z.boolean().optional(),
+  pageIsEmpty: z.boolean().optional(),
+  eligible: z.boolean().optional(),
+  fixture: z.enum(["minimal", "persian-dashboard"]).optional(),
+  fontStatus: z.enum(["available", "unavailable", "unknown"]).optional(),
+  reasonCode: z.enum(["smoke_disabled", "build_mismatch", "document_unidentified", "document_scope_mismatch", "protected_document", "page_not_blank", "target_changed", "font_list_failed", "persian_font_unavailable"]).optional(),
+  persianFontFamily: z.string().min(1).max(100).optional(),
+}).strict().superRefine((response, context) => {
+  const issue = (path: string, message: string) => context.addIssue({ code: "custom", path: [path], message });
+  const hasEligibility = response.expectedDocumentId !== undefined && response.documentId !== undefined &&
+    response.documentTitle !== undefined && response.pageId !== undefined && response.pageName !== undefined &&
+    response.protectedDocument !== undefined && response.pageIsEmpty !== undefined && response.eligible !== undefined;
+  const hasFontReadiness = response.expectedDocumentId !== undefined && response.expectedPageId !== undefined &&
+    response.documentId !== undefined && response.pageId !== undefined && response.fixture !== undefined && response.fontStatus !== undefined;
+  if (response.phase === "protocol_probe" && (response.expectedDocumentId !== undefined || response.expectedPageId !== undefined ||
+      response.documentId !== undefined || response.documentTitle !== undefined || response.pageId !== undefined || response.pageName !== undefined ||
+      response.protectedDocument !== undefined || response.pageIsEmpty !== undefined || response.eligible !== undefined || response.fixture !== undefined ||
+      response.fontStatus !== undefined || response.reasonCode !== undefined || response.persianFontFamily !== undefined))
+    issue("phase", "The protocol probe response must not contain document or font details.");
+  if (response.phase === "eligibility" && (!hasEligibility || response.expectedPageId !== undefined || response.fixture !== undefined ||
+      response.fontStatus !== undefined || response.persianFontFamily !== undefined || (response.eligible === true) === (response.reasonCode !== undefined)))
+    issue("phase", "The eligibility response is missing read-only document/page evidence or includes font data.");
+  if (response.phase === "eligibility" && response.eligible === true &&
+      (response.documentId !== response.expectedDocumentId || response.protectedDocument !== false || response.pageIsEmpty !== true))
+    issue("eligible", "An eligible target must match the expected document, be unprotected, and have a blank page.");
+  if (response.phase === "font_readiness" && (!hasFontReadiness || response.documentTitle !== undefined || response.pageName !== undefined || response.protectedDocument !== undefined || response.pageIsEmpty !== undefined || response.eligible !== undefined))
+    issue("phase", "The font-readiness response is missing its target identity or includes unrelated eligibility data.");
+  if (response.phase === "font_readiness" && response.fontStatus !== undefined &&
+      ((response.fontStatus === "available") === (response.reasonCode !== undefined)))
+    issue("fontStatus", "A successful font check has no error reason, and a failed or unknown check must provide one.");
+});
+
+export type Pr1NativeSmokePreflightResult =
+  | { type: "pr1-native-smoke-preflight-result"; phase: "protocol_probe"; requestId: string; uiBuildId: string; pluginBuildId: string; compatible: boolean; smokeEnabled: boolean }
+  | { type: "pr1-native-smoke-preflight-result"; phase: "eligibility"; requestId: string; uiBuildId: string; pluginBuildId: string; compatible: boolean; smokeEnabled: boolean; expectedDocumentId: string; documentId: string; documentTitle: string; pageId: string; pageName: string; protectedDocument: boolean; pageIsEmpty: boolean; eligible: boolean; reasonCode?: "smoke_disabled" | "build_mismatch" | "document_unidentified" | "document_scope_mismatch" | "protected_document" | "page_not_blank" }
+  | { type: "pr1-native-smoke-preflight-result"; phase: "font_readiness"; requestId: string; uiBuildId: string; pluginBuildId: string; compatible: boolean; smokeEnabled: boolean; expectedDocumentId: string; expectedPageId: string; documentId: string; pageId: string; fixture: "minimal" | "persian-dashboard"; fontStatus: "available" | "unavailable" | "unknown"; reasonCode?: "smoke_disabled" | "build_mismatch" | "target_changed" | "protected_document" | "page_not_blank" | "font_list_failed" | "persian_font_unavailable"; persianFontFamily?: string };
+
 export const PluginToUISchema = z.discriminatedUnion("type", [
+  Pr1NativeSmokePreflightResultSchema,
   z.object({
     type: z.literal("plugin-runtime-handshake-result"),
     requestId: z.string().min(1).max(100),

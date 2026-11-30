@@ -41,10 +41,14 @@ import {
   chatTaskRetryLabel,
 } from "../shared/chat-task";
 import { runChatTask, chatTaskInput } from "./chat-task";
+import { runUniversalDesignTask } from "./universal-design-task";
 import { chatHistoryBridge, chatTaskBridge } from "./chat-task-bridge";
-import { readDesignContextBridge, renderDesignProgramBridge, taskContextRequest } from "./design-program-bridge";
+import { PR1_NATIVE_SMOKE_PREFLIGHT_BUDGET_MS, pr1NativeSmokePreflightBridge, readDesignContextBridge, renderDesignProgramBridge, taskContextRequest } from "./design-program-bridge";
 import { FW2_ENABLED } from "../shared/design-context-feature";
 import { FW5_VISUAL_QA_ENABLED, FW5_VISUAL_REVIEW_MODE } from "../shared/fw5-visual-qa-feature";
+import { FW7_BUILD_ID, PR1_NATIVE_SMOKE_ENABLED, PR1_NATIVE_SMOKE_VERSION } from "../shared/fw7-feature";
+import { pr1NativeSmokeExpectedStructure, pr1NativeSmokeRequiresFontReadiness, type Pr1NativeSmokeFixtureId } from "../shared/pr1-native-smoke-fixtures";
+import { createPr1NativeSmokeTask } from "./pr1-native-smoke";
 import { designEnginePreferenceBridge } from "./design-engine-preference-bridge";
 import { selectChatExecutionRoute } from "./universal-design-route";
 import { createFW5VisualReviewAdapter } from "./fw5-visual-review-adapter";
@@ -729,6 +733,13 @@ export default function App({ initialView = "home" }: { initialView?: PluginView
   const [chatBusy, setChatBusy] = useState(false);
   const [chatInspectionBatchActive, setChatInspectionBatchActive] = useState(false);
   const [chatActivity, setChatActivity] = useState("");
+  const [pr1NativeSmokeBusy, setPr1NativeSmokeBusy] = useState(false);
+  const [pr1NativeSmokeMessage, setPr1NativeSmokeMessage] = useState("");
+  const [pr1NativeSmokeTarget, setPr1NativeSmokeTarget] = useState<{ documentTitle: string; pageName: string; documentId: string; pageId: string } | null>(null);
+  const [pr1MinimalVerified, setPr1MinimalVerified] = useState(false);
+  const pr1MinimalVerifiedRef = useRef(false);
+  const pr1MinimalScope = useRef<{ documentId: string; pageId: string } | null>(null);
+  const pr1NativeSmokeLock = useRef(false);
   const [liveNativeRenderProgress, setLiveNativeRenderProgress] = useState<LiveNativeRenderProgress | null>(null);
   const [chatPendingTool, setChatPendingTool] = useState(false);
   const [chatRetryMessageId, setChatRetryMessageId] = useState<string | null>(null);
@@ -1332,6 +1343,9 @@ export default function App({ initialView = "home" }: { initialView?: PluginView
       } else if (message.type === "design-program-render-progress") {
         // The active Universal render bridge owns this correlated progress event.
         return;
+      } else if (message.type === "pr1-native-smoke-preflight-result") {
+        // The Native Renderer Smoke Test owns this read-only preflight response.
+        return;
       } else {
         const counts = message.counts;
         const fonts = [
@@ -1911,6 +1925,271 @@ export default function App({ initialView = "home" }: { initialView?: PluginView
     }
   };
 
+  const savePr1NativeSmokeCheckpoint = async (task: ChatTask) => {
+    const confirmation = await chatTaskBridge({
+      type: "chat-task-save",
+      requestId: nextRequestId(),
+      documentId: task.documentId,
+      chatId: task.chatId,
+      task,
+    });
+    if (!confirmation.success || !confirmation.revision)
+      throw new Error("The PR-1 smoke task checkpoint was not confirmed by Figma storage.");
+    if (!chatTask.current || chatTask.current.id !== task.id) chatTask.current = task;
+    setChatTaskSnapshot(structuredClone(task));
+    return { revision: confirmation.revision };
+  };
+
+  const executePr1NativeSmokeTask = async (task: ChatTask, controller: AbortController) => {
+    const smoke = task.pr1NativeSmoke;
+    if (!smoke) throw new Error("The selected task is not a PR-1 native smoke task.");
+    if (FW5_VISUAL_QA_ENABLED)
+      throw new Error("PR-1 smoke requires FW5 visual review to be off so the route remains provider-free.");
+    const assertCurrentSmoke = () => {
+      if (controller.signal.aborted) throw new Error("The PR-1 smoke run was stopped; attached native work is retained.");
+      if (chatTask.current !== task || activeChatIdRef.current !== task.chatId)
+        throw new Error("The PR-1 smoke task is no longer the active Chat task. Its existing checkpoint was retained.");
+    };
+    smoke.status = "running";
+    task.status = "running";
+    delete task.error;
+    await savePr1NativeSmokeCheckpoint(task);
+    await runUniversalDesignTask(task, {
+      model: async () => { throw new Error("pr1_smoke_provider_route_disabled"); },
+      save: savePr1NativeSmokeCheckpoint,
+      progress: setChatActivity,
+      assertAuthorized: async () => { assertCurrentSmoke(); },
+      renderProgram: async (program, requestId, expectedRootNodeId, contextTicket, taskGeneration, signal, onProgress, onDiagnostic) => {
+        assertCurrentSmoke();
+        const response = await renderDesignProgramBridge({
+          type: "design-program-render",
+          requestId,
+          taskId: task.id,
+          taskGeneration,
+          documentId: task.documentId,
+          expectedRootNodeId,
+          contextTicket,
+          pr1NativeSmokeAuthorization: {
+            version: PR1_NATIVE_SMOKE_VERSION,
+            fixture: smoke.fixture,
+            fixtureDigest: smoke.fixtureDigest,
+            expectedPageId: smoke.pageId,
+            disposableFileConfirmed: true,
+          },
+          program,
+        }, { signal, onProgress, onDiagnostic });
+        assertCurrentSmoke();
+        return response;
+      },
+      onNativeRenderProgress: (screenId, progress) => {
+        if (!progress.nativeRootNodeId || !progress.nativeParentNodeId || !progress.pageId ||
+            progress.nativeParentNodeId !== progress.pageId) return;
+        setLiveNativeRenderProgress({ taskId: task.id,
+          taskGeneration: progress.taskGeneration ?? `generation-${task.universalManifest?.fingerprint ?? task.id}`,
+          screenId, nativeRootNodeId: progress.nativeRootNodeId, nativeParentNodeId: progress.nativeParentNodeId,
+          pageId: progress.pageId, attached: true, acknowledged: false });
+      },
+      inspectProgram: async (request) => {
+        assertCurrentSmoke();
+        const result = await taskNativeBridge(request);
+        assertCurrentSmoke();
+        if (result.type !== "task-native-inspection-result")
+          throw new Error("Figma returned an unexpected response for the PR-1 native readback.");
+        return result;
+      },
+      signal: controller.signal,
+      isCurrent: () => chatTask.current === task && activeChatIdRef.current === task.chatId,
+      timingEvidence: "live",
+      maxConcurrentModelCalls: 1,
+    });
+    assertCurrentSmoke();
+    const providerRequests = task.universalMetrics
+      ? task.universalMetrics.planRequests + task.universalMetrics.programRequests + task.universalMetrics.repairRequests
+      : 0;
+    if (providerRequests !== 0)
+      throw new Error("The PR-1 smoke task recorded a non-zero provider request count.");
+    if (!task.universalScreens?.every((screen) => screen.status === "verified" && screen.nativeReadbackRevision))
+      throw new Error("The PR-1 smoke task returned without a verified native readback checkpoint.");
+    smoke.status = "completed";
+    await savePr1NativeSmokeCheckpoint(task);
+    if (smoke.fixture === "minimal") {
+      pr1MinimalVerifiedRef.current = true;
+      pr1MinimalScope.current = { documentId: task.documentId, pageId: smoke.pageId };
+      setPr1MinimalVerified(true);
+    }
+    const expected = pr1NativeSmokeExpectedStructure(smoke.fixture);
+    setPr1NativeSmokeMessage(`PASS · ${smoke.fixture} · ${expected.editableTextCount} editable text nodes expected · checkpoint and native readback confirmed · 0 provider requests.`);
+  };
+
+  const resumePr1NativeSmokeTask = async (task: ChatTask) => {
+    if (pr1NativeSmokeLock.current || !task.pr1NativeSmoke || task.status === "completed") return;
+    pr1NativeSmokeLock.current = true;
+    setPr1NativeSmokeBusy(true);
+    chatRunning.current = true;
+    chatStopRequested.current = false;
+    setChatBusy(true);
+    setChatPendingTool(true);
+    setChatRetryMessageId(task.id);
+    const controller = new AbortController();
+    chatAbort.current = controller;
+    try {
+      setPr1NativeSmokeMessage(`Resuming ${task.pr1NativeSmoke.fixture} with the same task and any saved root identity…`);
+      await executePr1NativeSmokeTask(task, controller);
+      setChatPendingTool(false);
+      setChatRetryMessageId(null);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        task.pr1NativeSmoke.status = "failed";
+        task.status = "failed";
+        task.error = error instanceof Error ? error.message.slice(0, 400) : "The PR-1 native smoke task failed.";
+        try { await savePr1NativeSmokeCheckpoint(task); } catch { /* Keep the last confirmed checkpoint and native root. */ }
+        setPr1NativeSmokeMessage(`FAIL · ${task.pr1NativeSmoke.fixture} · ${error instanceof Error ? error.message : "Inspect the Safe Diagnostics export."}`);
+      } else {
+        setPr1NativeSmokeMessage("STOPPED · the existing native root and last confirmed checkpoint were retained for Resume.");
+      }
+      setChatPendingTool(true);
+      setChatRetryMessageId(task.id);
+    } finally {
+      if (chatAbort.current === controller) chatAbort.current = null;
+      chatRunning.current = false;
+      pr1NativeSmokeLock.current = false;
+      setChatBusy(false);
+      setPr1NativeSmokeBusy(false);
+      if (chatTask.current) setChatTaskSnapshot(structuredClone(chatTask.current));
+    }
+  };
+
+  const startPr1NativeSmoke = async (fixture: Pr1NativeSmokeFixtureId) => {
+    if (!PR1_NATIVE_SMOKE_ENABLED || pr1NativeSmokeLock.current) return;
+    if (fixture === "persian-dashboard" && !pr1MinimalVerifiedRef.current) {
+      setPr1NativeSmokeMessage("BLOCKED · run and verify the minimal fixture in this plugin session first.");
+      return;
+    }
+    if (FW5_VISUAL_QA_ENABLED) {
+      setPr1NativeSmokeMessage("BLOCKED · rebuild with FW5 visual review disabled; PR-1 smoke must make zero provider requests.");
+      return;
+    }
+    if (!chatTaskLoaded || !historyDocumentId) {
+      setPr1NativeSmokeMessage("BLOCKED · Chat history and its document scope are still loading.");
+      return;
+    }
+    if (chatTask.current || chatMessages.length > 0) {
+      setPr1NativeSmokeMessage("BLOCKED · select a new, empty Chat before starting a new fixture. Resume an existing smoke task from its saved task controls.");
+      return;
+    }
+    pr1NativeSmokeLock.current = true;
+    setPr1NativeSmokeBusy(true);
+    setPr1NativeSmokeTarget(null);
+    let controller: AbortController | undefined;
+    let task: ChatTask | undefined;
+    try {
+      const requestId = nextRequestId();
+      const preflightDeadlineAt = Date.now() + PR1_NATIVE_SMOKE_PREFLIGHT_BUDGET_MS;
+      const runPreflightPhase = (request: Parameters<typeof pr1NativeSmokePreflightBridge>[0]) =>
+        pr1NativeSmokePreflightBridge(request, undefined, Math.max(1, preflightDeadlineAt - Date.now()));
+      setPr1NativeSmokeMessage("PREFLIGHT · checking the UI/plugin protocol without reading Figma document data…");
+      const probe = await runPreflightPhase({ type: "pr1-native-smoke-preflight", phase: "protocol_probe",
+        requestId, uiBuildId: FW7_BUILD_ID });
+      if (probe.phase !== "protocol_probe") throw new Error("Figma returned the wrong preflight phase response.");
+      if (!probe.smokeEnabled || !PR1_NATIVE_SMOKE_ENABLED)
+        throw new Error("The loaded Figma plugin does not have the PR-1 smoke build flag enabled.");
+      if (!probe.compatible || probe.uiBuildId !== FW7_BUILD_ID || probe.pluginBuildId !== FW7_BUILD_ID)
+        throw new Error("The UI and plugin runtime build identities do not match. Rebuild and reopen the development plugin.");
+
+      setPr1NativeSmokeMessage("PREFLIGHT · checking document identity, protected title, and blank current page (read-only)…");
+      const eligibility = await runPreflightPhase({ type: "pr1-native-smoke-preflight", phase: "eligibility",
+        requestId, uiBuildId: FW7_BUILD_ID, expectedDocumentId: historyDocumentId });
+      if (eligibility.phase !== "eligibility") throw new Error("Figma returned the wrong preflight phase response.");
+      setPr1NativeSmokeTarget({ documentTitle: eligibility.documentTitle, pageName: eligibility.pageName,
+        documentId: eligibility.documentId, pageId: eligibility.pageId });
+      if (!eligibility.smokeEnabled || !eligibility.compatible)
+        throw new Error("The loaded Figma plugin does not match the opt-in smoke build.");
+      if (!eligibility.eligible) {
+        const reason = eligibility.reasonCode === "protected_document"
+          ? "The protected Test Shop — Phase 1 Storefront document cannot be used for this test."
+          : eligibility.reasonCode === "page_not_blank"
+            ? "The current page is not blank. Choose an empty disposable page; no canvas content was changed."
+            : "Figma could not confirm that the current blank page belongs to the active Chat document. No canvas write was started.";
+        throw new Error(reason);
+      }
+      if (eligibility.documentId === "unidentified-document" || eligibility.documentId !== historyDocumentId ||
+          eligibility.expectedDocumentId !== historyDocumentId)
+        throw new Error("Figma could not confirm the current document identity and page scope. No canvas write was started.");
+
+      if (pr1NativeSmokeRequiresFontReadiness(fixture)) {
+        setPr1NativeSmokeMessage("PREFLIGHT · checking local Persian-capable fonts for this fixture…");
+        const fontReadiness = await runPreflightPhase({ type: "pr1-native-smoke-preflight", phase: "font_readiness",
+          requestId, uiBuildId: FW7_BUILD_ID, expectedDocumentId: eligibility.documentId,
+          expectedPageId: eligibility.pageId, fixture });
+        if (fontReadiness.phase !== "font_readiness") throw new Error("Figma returned the wrong preflight phase response.");
+        if (fontReadiness.documentId !== eligibility.documentId || fontReadiness.pageId !== eligibility.pageId ||
+            !fontReadiness.compatible || !fontReadiness.smokeEnabled)
+          throw new Error("The Figma target or plugin build changed during font readiness. No canvas write was started.");
+        if (fontReadiness.fontStatus !== "available")
+          throw new Error(fontReadiness.fontStatus === "unavailable"
+          ? "No local Persian-capable Figma font was found. Install or enable a local font, then reopen the plugin; no font was downloaded."
+          : "Figma could not confirm local font availability. Reopen the plugin and retry preflight; no canvas write was started.");
+      }
+      if (fixture === "persian-dashboard" && pr1MinimalScope.current?.pageId === eligibility.pageId)
+        throw new Error("Run the Persian dashboard on a different authorized blank page or a fresh disposable file than the minimal fixture.");
+      const fixtureSummary = fixture === "minimal"
+        ? "Minimal fixture: one native viewport frame, one editable Persian text node, and one colored shape."
+        : "Persian dashboard: one 390 × 844 native viewport frame with scroll content, editable RTL text, native shapes, Auto Layout, and activity/navigation sections.";
+      const accepted = window.confirm(
+        `PR-1 Native Renderer Smoke Test · AI-free · zero provider calls\n\nTarget document: ${eligibility.documentTitle}\nTarget page: ${eligibility.pageName}\nDocument ID: ${eligibility.documentId}\nPage ID: ${eligibility.pageId}\n\n${fixtureSummary}\nThis run will write exactly one new native root on this page. Confirm that this is an authorized blank disposable Figma file/page and approve this one run.`,
+      );
+      if (!accepted) {
+        setPr1NativeSmokeMessage("NOT_RUN · the disposable-file confirmation was declined; the canvas was not changed.");
+        return;
+      }
+      if (!activeChatIdRef.current) await createNewChat();
+      const chatId = activeChatIdRef.current;
+      if (!chatId) throw new Error("A separate Chat history slot is required to checkpoint this smoke task.");
+      const taskId = `pr1-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      task = createPr1NativeSmokeTask({ taskId, chatId, documentId: eligibility.documentId,
+        pageId: eligibility.pageId, fixture });
+      chatTask.current = task;
+      setChatTaskSnapshot(structuredClone(task));
+      setChatPendingTool(true);
+      setChatRetryMessageId(task.id);
+      setChatMessages([]);
+      setPr1NativeSmokeMessage(`AUTHORIZED · ${fixture} · saving the existing Chat task checkpoint before native dispatch…`);
+      controller = new AbortController();
+      chatAbort.current = controller;
+      chatRunning.current = true;
+      setChatBusy(true);
+      task.pr1NativeSmoke!.status = "running";
+      task.status = "running";
+      await savePr1NativeSmokeCheckpoint(task);
+      await executePr1NativeSmokeTask(task, controller);
+      setChatPendingTool(false);
+      setChatRetryMessageId(null);
+    } catch (error) {
+      if (controller?.signal.aborted) {
+        setPr1NativeSmokeMessage("STOPPED · the existing native root and last confirmed checkpoint were retained for Resume.");
+        setChatPendingTool(true);
+        if (task) setChatRetryMessageId(task.id);
+        return;
+      }
+      if (task?.pr1NativeSmoke && chatRunning.current && !controller?.signal.aborted) {
+        task.pr1NativeSmoke.status = "failed";
+        task.status = "failed";
+        task.error = error instanceof Error ? error.message.slice(0, 400) : "The PR-1 native smoke task failed.";
+        try { await savePr1NativeSmokeCheckpoint(task); } catch { /* Keep the last confirmed checkpoint and native root. */ }
+        setChatPendingTool(true);
+        setChatRetryMessageId(task.id);
+      }
+      setPr1NativeSmokeMessage(`${task ? "FAIL" : "BLOCKED"} · ${error instanceof Error ? error.message : "The PR-1 preflight or checkpoint failed."}`);
+    } finally {
+      if (controller && chatAbort.current === controller) chatAbort.current = null;
+      chatRunning.current = false;
+      setChatBusy(false);
+      pr1NativeSmokeLock.current = false;
+      setPr1NativeSmokeBusy(false);
+      if (chatTask.current) setChatTaskSnapshot(structuredClone(chatTask.current));
+    }
+  };
+
   const duplicateConversation = async (source: ChatHistoryConversation) => {
     if (!canSwitchChatsNow() || !historyDocumentId) return;
     chatSwitching.current = true;
@@ -2089,6 +2368,10 @@ export default function App({ initialView = "home" }: { initialView?: PluginView
       chatSwitchBusy
     )
       return;
+    if (retry && chatTask.current?.pr1NativeSmoke) {
+      await resumePr1NativeSmokeTask(chatTask.current);
+      return;
+    }
     if (!companionToken || !chatExecutionModel || !chatReady) return;
     if (!retry && chatTask.current && chatTask.current.status !== "completed") return;
     const text = chatInput.trim();
@@ -4612,6 +4895,12 @@ export default function App({ initialView = "home" }: { initialView?: PluginView
           canResume={chatReady && !toolBusy && !chatSwitchBusy}
           onStop={stopChat}
           onResume={() => void sendChatMessage(true)}
+          pr1NativeSmokeEnabled={PR1_NATIVE_SMOKE_ENABLED}
+          pr1NativeSmokeBusy={pr1NativeSmokeBusy}
+          pr1MinimalVerified={pr1MinimalVerified}
+          pr1NativeSmokeMessage={pr1NativeSmokeMessage}
+          pr1NativeSmokeTarget={pr1NativeSmokeTarget}
+          onStartPr1NativeSmoke={(fixture) => void startPr1NativeSmoke(fixture)}
           onNavigate={(view) => dispatchNavigation({ type: "navigate", view })}
         />
       ) : activeView === "chat" ? (

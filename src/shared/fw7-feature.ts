@@ -1,6 +1,8 @@
 export const FW7_DIAGNOSTICS_FEATURE = "fw7-diagnostics-v1" as const;
 export const FW7_DIAGNOSTICS_ENABLED = import.meta.env.VITE_FW7_DIAGNOSTICS === FW7_DIAGNOSTICS_FEATURE;
 export const FW7_BUILD_ID = import.meta.env.VITE_FW7_BUILD_ID || "source-unknown";
+export const PR1_NATIVE_SMOKE_VERSION = "pr1-native-smoke-v1" as const;
+export const PR1_NATIVE_SMOKE_ENABLED = import.meta.env.VITE_PR1_NATIVE_SMOKE === PR1_NATIVE_SMOKE_VERSION;
 
 const flag = (name: string, enabledValue: string): boolean | null => {
   const value = import.meta.env[name];
@@ -17,4 +19,5 @@ export const FW7_FEATURE_FLAGS = {
   fw5b: fw5Enabled === null ? null : fw5Enabled &&
     ["review", "review+bounded-repair"].includes(import.meta.env.VITE_FW5_VISUAL_QA_MODE ?? ""),
   fw7: FW7_DIAGNOSTICS_ENABLED,
+  pr1NativeSmoke: PR1_NATIVE_SMOKE_ENABLED,
 } as const;

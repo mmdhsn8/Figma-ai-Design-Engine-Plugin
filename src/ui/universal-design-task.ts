@@ -2153,7 +2153,7 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
         eventAtMs: Date.now(), elapsedMs: readbackDurationMs, operationId: inspectRequestId,
         nativeRootNodeId: screen.nativeRootNodeId,
         nativeParentNodeId: inspection.nodes?.find(({ ref }) => ref === screen.rootRef)?.parentId ?? screen.nativeParentNodeId,
-        pageId: inspection.nativePageId, receiptId: inspection.geometry?.receipt ?? renderReceiptId,
+        pageId: inspection.nativePageId, receiptId: renderReceiptId,
         nodeCount: inspection.geometry?.measuredNodes, qaFindingCodes: readbackFindingCodes,
         rejectionStage: inspection.geometry?.coverage === "complete" ? undefined : "geometry_coverage",
         reasonCode: inspection.geometry?.coverage === "complete" ? undefined : "native_geometry_incomplete",
@@ -2194,7 +2194,7 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
           boundary: "native_readback_failed", outcome: "failed", eventAtMs: Date.now(), elapsedMs: readbackDurationMs,
           operationId: inspectRequestId, nativeRootNodeId: screen.nativeRootNodeId,
           nativeParentNodeId: screen.nativeParentNodeId, pageId: inspection.nativePageId,
-          receiptId: inspection.geometry?.receipt ?? renderReceiptId, nodeCount: inspection.geometry?.measuredNodes,
+          receiptId: renderReceiptId, nodeCount: inspection.geometry?.measuredNodes,
           qaFindingCodes: readbackFindingCodes, rejectionStage: "native_readback_validation",
           reasonCode: screen.errorCode,
         });
@@ -2225,7 +2225,7 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
         boundary: "native_readback_validated", outcome: "completed", eventAtMs: Date.now(),
         elapsedMs: readbackDurationMs, operationId: inspectRequestId, nativeRootNodeId: screen.nativeRootNodeId,
         nativeParentNodeId: screen.nativeParentNodeId, pageId: inspection.nativePageId,
-        receiptId: inspection.geometry?.receipt ?? renderReceiptId, nodeCount: verified.nodeCount,
+        receiptId: renderReceiptId, nodeCount: verified.nodeCount,
         qaFindingCodes: readbackFindingCodes,
       });
       fw7Telemetry.record({ runId: task.id, taskId: task.id, screenId: screen.screenId, requestIdHash: fw7CorrelationHash(inspectRequestId), rootNodeHash: fw7CorrelationHash(screen.nativeRootNodeId), boundary: "task-owner", kind: "native_readback_result", stage: "native_readback", operation: "task-native-inspect", result: "confirmed", durationMs: readbackDurationMs, observedCount: verified.nodeCount });

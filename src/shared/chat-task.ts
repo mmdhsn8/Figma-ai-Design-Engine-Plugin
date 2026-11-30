@@ -33,6 +33,7 @@ import {
   UniversalDesignMetricsSchema,
   UniversalScreenCheckpointSchema,
 } from "./universal-design.js";
+import { PR1_NATIVE_SMOKE_VERSION } from "./fw7-feature.js";
 
 export const CHAT_TASK_MAX_MUTATIONS = 240;
 export const CHAT_EXECUTION_SEGMENT_MAX_MUTATIONS = 32;
@@ -474,6 +475,15 @@ export const ChatTaskSchema = z
       .optional(),
     intent: z.enum(["create", "edit", "inspect", "explain", "continue"]).optional(),
     executionRoute: z.enum(["legacy", "universal-design-v1"]).optional(),
+    pr1NativeSmoke: z.object({
+      version: z.literal(PR1_NATIVE_SMOKE_VERSION),
+      fixture: z.enum(["minimal", "persian-dashboard"]),
+      fixtureDigest: z.string().regex(/^pr1v1-[a-f0-9]{16}$/u),
+      pageId: z.string().min(1).max(200),
+      disposableFileConfirmed: z.literal(true),
+      providerRequests: z.literal(0),
+      status: z.enum(["authorized", "running", "failed", "completed"]),
+    }).strict().optional(),
     generationIntent: ChatGenerationIntentSchema.optional(),
     generationLink: ChatGenerationLinkSchema.optional(),
     projectPlan: ProjectPlanV1Schema.optional(),
@@ -1120,6 +1130,17 @@ export function chatTaskSafeDiagnostic(task: ChatTask): Record<string, unknown> 
       : {}),
     taskId: task.id,
     executionRoute: task.executionRoute ?? "legacy",
+    ...(task.pr1NativeSmoke ? {
+      nativeSmoke: {
+        version: task.pr1NativeSmoke.version,
+        fixture: task.pr1NativeSmoke.fixture,
+        fixtureDigest: task.pr1NativeSmoke.fixtureDigest,
+        pageId: task.pr1NativeSmoke.pageId,
+        disposableFileConfirmed: task.pr1NativeSmoke.disposableFileConfirmed,
+        providerRequests: task.pr1NativeSmoke.providerRequests,
+        status: task.pr1NativeSmoke.status,
+      },
+    } : {}),
     generationRoute: task.executionRoute === "universal-design-v1"
       ? "universal_design_v1"
       : task.generationLink

@@ -15,9 +15,12 @@ import { createMockApi } from "./figma-mock";
 import { designProgramFixtures } from "./fixtures/design-programs";
 import { projectNativeLayoutExpectations } from "../src/shared/fw4-geometry";
 import type { taskNativeBridge as taskNativeBridgeType } from "../src/ui/task-native-bridge";
-import { DesignProgramV1Schema } from "../src/shared/design-program";
+import { DesignProgramV1Schema, type DesignProgramV1 } from "../src/shared/design-program";
 import { nativeRenderAckBudgetMs } from "../src/ui/design-program-bridge";
 import type { renderDesignProgramBridge as renderDesignProgramBridgeType } from "../src/ui/design-program-bridge";
+import { pr1NativeSmokeExpectedStructure, pr1NativeSmokeFixtureDigest, pr1NativeSmokeProgram } from "../src/shared/pr1-native-smoke-fixtures";
+import { createPr1NativeSmokeTask } from "../src/ui/pr1-native-smoke";
+import { runUniversalDesignTask } from "../src/ui/universal-design-task";
 
 const pluginBundle = readFileSync(new URL("../dist/plugin.js", import.meta.url), "utf8");
 const uiHtml = readFileSync(new URL("../dist/ui.html", import.meta.url), "utf8");
@@ -32,7 +35,8 @@ let compiledDesignProgramBridge = "";
 beforeAll(async () => {
   const output = await build({
     configFile: fileURLToPath(new URL("../vite.ui.config.ts", import.meta.url)),
-    define: { "import.meta.env.VITE_FW7_BUILD_ID": JSON.stringify(bundledBuildId) },
+    define: { "import.meta.env.VITE_FW7_BUILD_ID": JSON.stringify(bundledBuildId),
+      "import.meta.env.VITE_FW7_DIAGNOSTICS": JSON.stringify("fw7-diagnostics-v1") },
     build: {
       write: false,
       emptyOutDir: false,
@@ -52,7 +56,8 @@ beforeAll(async () => {
 
   const taskOutput = await build({
     configFile: fileURLToPath(new URL("../vite.ui.config.ts", import.meta.url)),
-    define: { "import.meta.env.VITE_FW7_BUILD_ID": JSON.stringify(bundledBuildId) },
+    define: { "import.meta.env.VITE_FW7_BUILD_ID": JSON.stringify(bundledBuildId),
+      "import.meta.env.VITE_FW7_DIAGNOSTICS": JSON.stringify("fw7-diagnostics-v1") },
     build: {
       write: false,
       emptyOutDir: false,
@@ -72,7 +77,8 @@ beforeAll(async () => {
 
   const designOutput = await build({
     configFile: fileURLToPath(new URL("../vite.ui.config.ts", import.meta.url)),
-    define: { "import.meta.env.VITE_FW7_BUILD_ID": JSON.stringify(bundledBuildId) },
+    define: { "import.meta.env.VITE_FW7_BUILD_ID": JSON.stringify(bundledBuildId),
+      "import.meta.env.VITE_FW7_DIAGNOSTICS": JSON.stringify("fw7-diagnostics-v1") },
     build: {
       write: false,
       emptyOutDir: false,
@@ -102,6 +108,398 @@ function savedFingerprint(value: unknown): string {
 }
 
 describe("Figma main sandbox runtime compatibility", () => {
+  it.skipIf(process.env.FAD_EXPECT_PR1_NATIVE_SMOKE_BUILD !== "1")(
+    "runs authorized minimal and Persian dashboard fixtures through emitted UI bridges, plugin controller, renderer, readback and durable task checkpoint",
+    async () => {
+      const mock = createMockApi({ simulateFill: true });
+      for (const page of [mock.page, mock.otherPage]) {
+        const pageData = new Map<string, string>();
+        Object.assign(page, {
+          getPluginData: (key: string) => pageData.get(key) ?? "",
+          setPluginData: (key: string, value: string) => pageData.set(key, value),
+        });
+      }
+      const events = new EventTarget();
+      const pluginMessages: Array<Record<string, unknown>> = [];
+      const figma = mock.api as unknown as {
+        showUI: ReturnType<typeof vi.fn>;
+        ui: { onmessage?: unknown; postMessage: (message: unknown) => void };
+        fileKey: string;
+        currentPage: { id: string };
+        root: { name?: string };
+      };
+      figma.showUI = vi.fn();
+      figma.root.name = "PR-1 disposable mock file";
+      figma.ui = {
+        onmessage: undefined,
+        postMessage: (message) => {
+          const reply = message as Record<string, unknown>;
+          pluginMessages.push(reply);
+          events.dispatchEvent(new MessageEvent("message", { data: { pluginMessage: reply } }));
+        },
+      };
+      const pluginContext = createContext({ figma, __html__: uiHtml, setTimeout, clearTimeout, setInterval, clearInterval,
+        console: { log: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } },
+        { codeGeneration: { strings: false, wasm: false } });
+      runInContext(pluginBundle, pluginContext);
+      const pluginRequest = (pluginContext as unknown as { figma: { ui: { onmessage: (message: unknown) => Promise<void> } } }).figma.ui.onmessage;
+      const uiContext = createContext({
+        window: {
+          __fadBuildId: bundledBuildId,
+          addEventListener: events.addEventListener.bind(events),
+          removeEventListener: events.removeEventListener.bind(events),
+          setTimeout: globalThis.setTimeout.bind(globalThis), clearTimeout: globalThis.clearTimeout.bind(globalThis),
+          setInterval: globalThis.setInterval.bind(globalThis), clearInterval: globalThis.clearInterval.bind(globalThis),
+        },
+        parent: { postMessage: ({ pluginMessage }: { pluginMessage: unknown }) => { void pluginRequest(pluginMessage); } },
+        setTimeout, clearTimeout, setInterval, clearInterval, performance: globalThis.performance, MessageEvent,
+        console: { info: vi.fn(), log: vi.fn() },
+      });
+      runInContext(compiledUiBridge, uiContext);
+      runInContext(compiledDesignProgramBridge, uiContext);
+      runInContext(compiledTaskNativeBridge, uiContext);
+      const bridges = uiContext as unknown as {
+        FadCompiledUiBridge: { chatTaskBridge: typeof chatTaskBridgeType };
+        FadCompiledDesignProgramBridge: { renderDesignProgramBridge: typeof renderDesignProgramBridgeType };
+        FadCompiledTaskNativeBridge: { taskNativeBridge: typeof taskNativeBridgeType };
+      };
+      for (const fixture of ["minimal", "persian-dashboard"] as const) {
+        if (fixture === "persian-dashboard") mock.switchCurrentPage();
+        const targetPage = fixture === "minimal" ? mock.page : mock.otherPage;
+        const documentId = `${figma.fileKey}-${targetPage.id.replaceAll(":", "_")}`;
+        const taskId = `pr1-emitted-${fixture}-01`;
+        const task = createPr1NativeSmokeTask({ taskId, chatId: `chat-pr1-emitted-${fixture}`, documentId,
+          pageId: targetPage.id, fixture });
+        task.status = "running";
+        task.pr1NativeSmoke!.status = "running";
+        const checkpointRevisions: Array<{ hash: string; bytes: number }> = [];
+        let saveOrdinal = 0;
+        const save = async (snapshot: typeof task) => {
+          const result = await bridges.FadCompiledUiBridge.chatTaskBridge({
+            type: "chat-task-save", requestId: `pr1-save-${fixture}-${String(++saveOrdinal).padStart(2, "0")}`,
+            documentId, chatId: task.chatId, task: snapshot,
+          });
+          if (!result.success || !result.revision) throw new Error(`The emitted checkpoint bridge failed: ${result.errorCode ?? "unconfirmed"}`);
+          checkpointRevisions.push(result.revision);
+          return { revision: result.revision };
+        };
+        const provider = vi.fn(async () => { throw new Error("The emitted PR-1 fixture must not call a provider."); });
+        const signal = new AbortController().signal;
+        let dispatchedProgram: DesignProgramV1 | undefined;
+        let dispatchedTaskGeneration: string | undefined;
+        await save(task);
+        try { await runUniversalDesignTask(task, {
+          model: provider,
+          save,
+          progress: () => undefined,
+          assertAuthorized: async () => undefined,
+          renderProgram: (program, requestId, expectedRootNodeId, contextTicket, taskGeneration, renderSignal, onProgress, onDiagnostic) => {
+            dispatchedProgram = program;
+            dispatchedTaskGeneration = taskGeneration;
+            return bridges.FadCompiledDesignProgramBridge.renderDesignProgramBridge({
+              type: "design-program-render", requestId, taskId, taskGeneration, documentId,
+              expectedRootNodeId, contextTicket,
+              pr1NativeSmokeAuthorization: { version: "pr1-native-smoke-v1", fixture,
+                fixtureDigest: pr1NativeSmokeFixtureDigest(fixture), expectedPageId: targetPage.id, disposableFileConfirmed: true },
+              program,
+            }, { signal: renderSignal, onProgress, onDiagnostic });
+          },
+          inspectProgram: async (request) => {
+            const response = await bridges.FadCompiledTaskNativeBridge.taskNativeBridge(request);
+            if (response.type !== "task-native-inspection-result") throw new Error("The emitted native bridge returned an unexpected response.");
+            return response;
+          },
+          signal,
+          isCurrent: () => true,
+          timingEvidence: "mock",
+          maxConcurrentModelCalls: 1,
+        }); } catch (error) {
+          const failedRender = [...pluginMessages].reverse().find((message) => message.type === "design-program-render-result");
+          throw new Error(JSON.stringify({ fixture, cause: error instanceof Error ? error.message : String(error), failedRender }), { cause: error });
+        }
+        task.pr1NativeSmoke!.status = "completed";
+        await save(task);
+
+        const root = targetPage.children.find((node) => node.getPluginData("fad.tool.task-id.v1") === taskId);
+        const expected = pr1NativeSmokeExpectedStructure(fixture);
+        const nativeNodes = mock.nodes.filter((node) => node.getPluginData("fad.tool.task-id.v1") === taskId);
+        expect(root).toBeDefined();
+        expect(root?.parent?.id).toBe(targetPage.id);
+        expect(targetPage.children.filter((node) => node.getPluginData("fad.tool.task-id.v1") === taskId)).toHaveLength(1);
+        expect(task.status).toBe("completed");
+        expect(task.universalScreens?.[0]).toMatchObject({ status: "verified", nativeRootNodeId: root?.id,
+          nativeParentNodeId: targetPage.id, nativeAttachmentStatus: "verified" });
+        expect(task.universalScreens?.[0]?.nativeReadbackRevision).toMatch(/^v1-[a-f0-9]{1,8}$/u);
+        expect(task.universalMetrics).toMatchObject({ planRequests: 0, programRequests: 0, repairRequests: 0, providerRounds: 0 });
+        expect(provider).not.toHaveBeenCalled();
+        expect(checkpointRevisions.length).toBeGreaterThanOrEqual(4);
+        expect(checkpointRevisions.at(-1)).toEqual(checkpointRevision(checkpointJson(task)));
+        expect(pluginMessages.some((message) => message.type === "design-program-render-result" && message.success === true && message.taskId === taskId)).toBe(true);
+        expect(pluginMessages.some((message) => message.type === "task-native-inspection-result" && message.success === true && message.taskId === taskId)).toBe(true);
+        expect(nativeNodes).toHaveLength(Object.values(expected.nodeTypes).reduce((sum, count) => sum + count, 0) + 2);
+        expect(nativeNodes.filter(({ type }) => type === "TEXT")).toHaveLength(expected.editableTextCount);
+        expect(mock.page.children.filter((node) => node.getPluginData("fad.tool.task-id.v1") === taskId)).toHaveLength(fixture === "minimal" ? 1 : 0);
+        expect(mock.otherPage.children.filter((node) => node.getPluginData("fad.tool.task-id.v1") === taskId)).toHaveLength(fixture === "persian-dashboard" ? 1 : 0);
+        if (fixture === "persian-dashboard") {
+          expect(root).toMatchObject({ width: 390, height: 844, overflowDirection: "VERTICAL" });
+          expect(nativeNodes.find(({ name }) => name === "Notice body with wrapping")).toMatchObject({ type: "TEXT", textAutoResize: "HEIGHT" });
+          expect(nativeNodes.find(({ name }) => name === "Short home navigation label"))
+            .toMatchObject({ type: "TEXT", textAutoResize: "WIDTH_AND_HEIGHT", characters: "خانه" });
+        }
+        if (fixture === "minimal") {
+          const originalNodeIds = mock.nodes.map(({ id }) => id).sort();
+          const resumed = await bridges.FadCompiledDesignProgramBridge.renderDesignProgramBridge({
+            type: "design-program-render", requestId: "pr1-resume-minimal-01", taskId,
+            ...(dispatchedTaskGeneration ? { taskGeneration: dispatchedTaskGeneration } : {}),
+            documentId, expectedRootNodeId: root!.id,
+            pr1NativeSmokeAuthorization: { version: "pr1-native-smoke-v1", fixture,
+              fixtureDigest: pr1NativeSmokeFixtureDigest(fixture), expectedPageId: targetPage.id, disposableFileConfirmed: true },
+            program: dispatchedProgram!,
+          });
+          expect(resumed.success).toBe(true);
+          expect(targetPage.children.map(({ id }) => id)).toEqual([root!.id]);
+          expect(mock.nodes.map(({ id }) => id).sort()).toEqual(originalNodeIds);
+        }
+      }
+    },
+  );
+
+  it("keeps the developer smoke preflight read-only and rejects the protected document before native writes", async () => {
+    const mock = createMockApi();
+    const messages: Array<Record<string, unknown>> = [];
+    const listAvailableFontsAsync = vi.fn(async () => [{ fontName: { family: "Arial", style: "Regular" } }]);
+    const figma = mock.api as unknown as {
+      showUI: ReturnType<typeof vi.fn>;
+      listAvailableFontsAsync: typeof listAvailableFontsAsync;
+      ui: { onmessage?: unknown; postMessage: (message: unknown) => void };
+      fileKey: string;
+      currentPage: { id: string };
+      root: { name?: string };
+    };
+    figma.showUI = vi.fn();
+    figma.listAvailableFontsAsync = listAvailableFontsAsync;
+    figma.ui = { onmessage: undefined, postMessage: (message) => messages.push(message as Record<string, unknown>) };
+    figma.root.name = "Test Shop — Phase 1 Storefront";
+    const context = createContext({ figma, __html__: uiHtml, setTimeout, clearTimeout, setInterval, clearInterval,
+      console: { log: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } },
+      { codeGeneration: { strings: false, wasm: false } });
+    runInContext(pluginBundle, context);
+    const request = (context as unknown as { figma: { ui: { onmessage: (message: unknown) => Promise<void> } } }).figma.ui.onmessage;
+    const documentId = `${figma.fileKey}-${figma.currentPage.id.replaceAll(":", "_")}`;
+    await request({ type: "pr1-native-smoke-preflight", phase: "eligibility", requestId: "pr1-preflight-readonly-01",
+      uiBuildId: bundledBuildId, expectedDocumentId: documentId });
+    expect(messages.at(-1)).toMatchObject({ type: "pr1-native-smoke-preflight-result", requestId: "pr1-preflight-readonly-01",
+      phase: "eligibility", uiBuildId: bundledBuildId, pluginBuildId: bundledBuildId, compatible: true,
+      documentId, protectedDocument: true, eligible: false, reasonCode: "protected_document", pageIsEmpty: true });
+    expect(listAvailableFontsAsync).not.toHaveBeenCalled();
+    expect(mock.page.children).toHaveLength(0);
+    const taskId = "pr1-smoke-guard-01";
+    await request({
+      type: "design-program-render", requestId: "pr1-protected-render-01", taskId, documentId,
+      uiBuildId: bundledBuildId,
+      pr1NativeSmokeAuthorization: { version: "pr1-native-smoke-v1", fixture: "minimal",
+        fixtureDigest: pr1NativeSmokeFixtureDigest("minimal"), expectedPageId: mock.page.id, disposableFileConfirmed: true },
+      program: pr1NativeSmokeProgram("minimal", `project-${taskId}`),
+    });
+    expect(messages.at(-1)).toMatchObject({ type: "design-program-render-result", requestId: "pr1-protected-render-01",
+      taskId, success: false, errorCode: "pr1_smoke_scope_rejected" });
+    expect(mock.page.children).toHaveLength(0);
+    expect(mock.nodes).toHaveLength(0);
+
+    figma.root.name = "PR-1 disposable mock file";
+    const existingRoot = mock.api.createFrame() as unknown as { name: string; resize(width: number, height: number): void };
+    existingRoot.name = "Existing root preserved";
+    existingRoot.resize(80, 60);
+    mock.page.appendChild(existingRoot as never);
+    const blankGuardTaskId = "pr1-smoke-blank-guard-02";
+    await request({
+      type: "design-program-render", requestId: "pr1-nonblank-render-02", taskId: blankGuardTaskId, documentId,
+      uiBuildId: bundledBuildId,
+      pr1NativeSmokeAuthorization: { version: "pr1-native-smoke-v1", fixture: "minimal",
+        fixtureDigest: pr1NativeSmokeFixtureDigest("minimal"), expectedPageId: mock.page.id, disposableFileConfirmed: true },
+      program: pr1NativeSmokeProgram("minimal", `project-${blankGuardTaskId}`),
+    });
+    expect(messages.at(-1)).toMatchObject({ type: "design-program-render-result", requestId: "pr1-nonblank-render-02",
+      taskId: blankGuardTaskId, success: false, errorCode: "pr1_smoke_scope_rejected" });
+    expect(mock.page.children).toEqual([existingRoot]);
+    expect(mock.nodes).toHaveLength(1);
+  });
+
+  it.skipIf(process.env.FAD_EXPECT_PR1_NATIVE_SMOKE_BUILD !== "1")(
+    "routes a correlated preflight through the Vite-compiled production UI bridge and emitted plugin bundle",
+    async () => {
+      const mock = createMockApi();
+      const events = new EventTarget();
+      const pluginMessages: Array<Record<string, unknown>> = [];
+      let sendInvalidPreflightOnce = false;
+      let hangFontList = false;
+      const listAvailableFontsAsync = vi.fn(async () => hangFontList
+        ? await new Promise<Array<{ fontName: { family: string; style: string } }>>(() => undefined)
+        : [{ fontName: { family: "Arial", style: "Regular" } }]);
+      const figma = mock.api as unknown as {
+        showUI: ReturnType<typeof vi.fn>;
+        listAvailableFontsAsync: typeof listAvailableFontsAsync;
+        ui: { onmessage?: unknown; postMessage: (message: unknown) => void };
+        fileKey: string;
+        currentPage: { id: string };
+        root: { name?: string };
+      };
+      figma.showUI = vi.fn();
+      figma.listAvailableFontsAsync = listAvailableFontsAsync;
+      figma.root.name = "PR1 Native Smoke Test";
+      figma.ui = {
+        onmessage: undefined,
+        postMessage: (message) => {
+          const reply = message as Record<string, unknown>;
+          pluginMessages.push(reply);
+          events.dispatchEvent(new MessageEvent("message", { data: { pluginMessage: reply } }));
+        },
+      };
+      const pluginContext = createContext({ figma, __html__: uiHtml, setTimeout, clearTimeout, setInterval, clearInterval,
+        console: { log: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } },
+        { codeGeneration: { strings: false, wasm: false } });
+      runInContext(pluginBundle, pluginContext);
+      const pluginRequest = (pluginContext as unknown as { figma: { ui: { onmessage: (message: unknown) => Promise<void> } } }).figma.ui.onmessage;
+      const originalPage = figma.currentPage;
+      const originalRoot = figma.root;
+      let blockDocumentReads = false;
+      let documentReadAttempts = 0;
+      Object.defineProperty(figma, "currentPage", { configurable: true, get: () => {
+        if (blockDocumentReads) throw new Error("The protocol probe must not read currentPage.");
+        documentReadAttempts++;
+        return originalPage;
+      } });
+      Object.defineProperty(figma, "root", { configurable: true, get: () => {
+        if (blockDocumentReads) throw new Error("The protocol probe must not read root.");
+        documentReadAttempts++;
+        return originalRoot;
+      } });
+      let capturePreflightTimeouts = false;
+      const preflightTimeouts: Array<() => void> = [];
+      const uiContext = createContext({
+        window: {
+          __fadBuildId: bundledBuildId,
+          addEventListener: events.addEventListener.bind(events),
+          removeEventListener: events.removeEventListener.bind(events),
+          setTimeout: (callback: () => void, delayMs: number) => {
+            if (capturePreflightTimeouts) {
+              preflightTimeouts.push(callback);
+              return -preflightTimeouts.length;
+            }
+            return globalThis.setTimeout(callback, delayMs);
+          },
+          clearTimeout: (timer: number) => { if (timer >= 0) globalThis.clearTimeout(timer); },
+        },
+        parent: { postMessage: ({ pluginMessage }: { pluginMessage: unknown }) => {
+          if (sendInvalidPreflightOnce && pluginMessage && typeof pluginMessage === "object") {
+            sendInvalidPreflightOnce = false;
+            void pluginRequest({ ...(pluginMessage as Record<string, unknown>), uiBuildId: undefined });
+          } else void pluginRequest(pluginMessage);
+        } },
+        setTimeout, clearTimeout, performance: globalThis.performance, MessageEvent,
+        console: { info: vi.fn(), log: vi.fn() },
+      });
+      runInContext(compiledDesignProgramBridge, uiContext);
+      const preflightBridge = (uiContext as unknown as {
+        FadCompiledDesignProgramBridge: { pr1NativeSmokePreflightBridge: (request: Record<string, unknown>) => Promise<Record<string, unknown>> };
+      }).FadCompiledDesignProgramBridge.pr1NativeSmokePreflightBridge;
+      const requestId = "pr1-preflight-bundle-01";
+      blockDocumentReads = true;
+      const probe = await preflightBridge({ type: "pr1-native-smoke-preflight", phase: "protocol_probe", requestId, uiBuildId: bundledBuildId });
+      blockDocumentReads = false;
+      expect(probe).toMatchObject({ type: "pr1-native-smoke-preflight-result", phase: "protocol_probe", requestId,
+        uiBuildId: bundledBuildId, pluginBuildId: bundledBuildId, compatible: true, smokeEnabled: true });
+      expect(documentReadAttempts).toBe(0);
+      expect(listAvailableFontsAsync).not.toHaveBeenCalled();
+      expect(Object.keys(probe).sort()).toEqual(["compatible", "phase", "pluginBuildId", "requestId", "smokeEnabled", "type", "uiBuildId"].sort());
+
+      const documentId = `${figma.fileKey}-${mock.page.id.replaceAll(":", "_")}`;
+      const eligibility = await preflightBridge({ type: "pr1-native-smoke-preflight", phase: "eligibility", requestId,
+        uiBuildId: bundledBuildId, expectedDocumentId: documentId });
+      expect(eligibility).toMatchObject({ type: "pr1-native-smoke-preflight-result", phase: "eligibility", requestId,
+        uiBuildId: bundledBuildId, pluginBuildId: bundledBuildId, compatible: true, smokeEnabled: true,
+        expectedDocumentId: documentId, documentId, documentTitle: "PR1 Native Smoke Test", protectedDocument: false,
+        pageId: mock.page.id, pageIsEmpty: true, eligible: true });
+      expect(listAvailableFontsAsync).not.toHaveBeenCalled();
+
+      const result = await preflightBridge({ type: "pr1-native-smoke-preflight", phase: "font_readiness", requestId,
+        uiBuildId: bundledBuildId, expectedDocumentId: documentId, expectedPageId: mock.page.id, fixture: "minimal" });
+      expect(result).toMatchObject({ type: "pr1-native-smoke-preflight-result", phase: "font_readiness", requestId,
+        uiBuildId: bundledBuildId, pluginBuildId: bundledBuildId, compatible: true, smokeEnabled: true,
+        expectedDocumentId: documentId, expectedPageId: mock.page.id, documentId, pageId: mock.page.id,
+        fixture: "minimal", fontStatus: "available" });
+      expect(listAvailableFontsAsync).toHaveBeenCalledTimes(1);
+      expect(pluginMessages).toHaveLength(3);
+      expect(pluginMessages.map(({ phase }) => phase)).toEqual(["protocol_probe", "eligibility", "font_readiness"]);
+      expect(mock.page.children).toHaveLength(0);
+      expect(mock.nodes).toHaveLength(0);
+
+      const exportDiagnostics = (context: object) => (context as { __FW7_EXPORT_DIAGNOSTICS__?: () => string }).__FW7_EXPORT_DIAGNOSTICS__?.();
+      const uiEvents = exportDiagnostics(uiContext);
+      const pluginEvents = exportDiagnostics(pluginContext);
+      if (uiEvents && pluginEvents) {
+        const uiSnapshot = JSON.parse(uiEvents) as { snapshots: Array<{ runId: string; events: Array<Record<string, unknown>> }> };
+        const pluginSnapshot = JSON.parse(pluginEvents) as { snapshots: Array<{ runId: string; events: Array<Record<string, unknown>> }> };
+        const correlatedUiEvents = uiSnapshot.snapshots.find(({ runId }) => runId === requestId)?.events ?? [];
+        const correlatedPluginEvents = pluginSnapshot.snapshots.find(({ runId }) => runId === requestId)?.events ?? [];
+        expect(correlatedUiEvents.map(({ kind, stage, result }) => `${kind}:${stage}:${result}`)).toEqual([
+          "bridge_dispatch:smoke_preflight_protocol_probe:started", "bridge_ack_received:smoke_preflight_protocol_probe:received",
+          "bridge_dispatch:smoke_preflight_eligibility:started", "bridge_ack_received:smoke_preflight_eligibility:received",
+          "bridge_dispatch:smoke_preflight_font_readiness:started", "bridge_ack_received:smoke_preflight_font_readiness:received",
+        ]);
+        expect(correlatedPluginEvents.map(({ kind, stage, operation, result }) => `${kind}:${stage}:${operation}:${result}`)).toEqual([
+          "bridge_request_received:smoke_preflight_protocol_probe:pr1-native-smoke-preflight:received",
+          "bridge_response_sent:smoke_preflight_protocol_probe:pr1-native-smoke-preflight-result:received",
+          "bridge_request_received:smoke_preflight_eligibility:pr1-native-smoke-preflight:received",
+          "bridge_response_sent:smoke_preflight_eligibility:pr1-native-smoke-preflight-result:received",
+          "bridge_request_received:smoke_preflight_font_readiness:pr1-native-smoke-preflight:received",
+          "native_api_call:smoke_preflight_font_readiness:list_available_fonts_async:started",
+          "native_api_call:smoke_preflight_font_readiness:list_available_fonts_async:succeeded",
+          "bridge_response_sent:smoke_preflight_font_readiness:pr1-native-smoke-preflight-result:received",
+        ]);
+      }
+      sendInvalidPreflightOnce = true;
+      const invalidRequestId = "pr1-preflight-error-02";
+      await expect(preflightBridge({ type: "pr1-native-smoke-preflight", phase: "protocol_probe", requestId: invalidRequestId,
+        uiBuildId: bundledBuildId })).rejects.toThrow(/protocol_probe request \(plugin protocol error\)/u);
+      expect(pluginMessages.at(-1)).toMatchObject({ type: "protocol-error", requestId: invalidRequestId });
+      expect(listAvailableFontsAsync).toHaveBeenCalledTimes(1);
+
+      hangFontList = true;
+      capturePreflightTimeouts = true;
+      const hungRequestId = "pr1-preflight-font-timeout-03";
+      const hungFontRequest = preflightBridge({ type: "pr1-native-smoke-preflight", phase: "font_readiness", requestId: hungRequestId,
+        uiBuildId: bundledBuildId, expectedDocumentId: documentId, expectedPageId: mock.page.id, fixture: "minimal" });
+      expect(preflightTimeouts).toHaveLength(1);
+      preflightTimeouts[0]!();
+      await expect(hungFontRequest).rejects.toThrow(/font readiness received no correlated plugin response within 4,000 ms/u);
+      const hungPluginEvents = JSON.parse(exportDiagnostics(pluginContext) ?? "{}").snapshots
+        .find(({ runId }: { runId: string }) => runId === hungRequestId)?.events ?? [];
+      expect(hungPluginEvents.map(({ kind, stage, operation, result }: Record<string, string>) => `${kind}:${stage}:${operation}:${result}`)).toEqual([
+        "bridge_request_received:smoke_preflight_font_readiness:pr1-native-smoke-preflight:received",
+        "native_api_call:smoke_preflight_font_readiness:list_available_fonts_async:started",
+      ]);
+      const hungUiEvents = JSON.parse(exportDiagnostics(uiContext) ?? "{}").snapshots
+        .find(({ runId }: { runId: string }) => runId === hungRequestId)?.events ?? [];
+      expect(hungUiEvents.at(-1)).toMatchObject({ kind: "bridge_ack_received", stage: "smoke_preflight_font_readiness",
+        result: "failed", reasonCode: "response_timeout" });
+      const existingRoot = mock.api.createFrame() as unknown as {
+        name: string; parent?: { id: string }; resize(width: number, height: number): void;
+        setPluginData(key: string, value: string): void;
+      };
+      existingRoot.name = "Pre-existing user root";
+      existingRoot.resize(120, 80);
+      existingRoot.setPluginData("fad.tool.task-id.v1", "preserve-this-root");
+      mock.page.appendChild(existingRoot as never);
+      const ineligible = await preflightBridge({ type: "pr1-native-smoke-preflight", phase: "eligibility",
+        requestId: "pr1-preflight-nonblank-04", uiBuildId: bundledBuildId, expectedDocumentId: documentId });
+      expect(ineligible).toMatchObject({ phase: "eligibility", eligible: false, pageIsEmpty: false, reasonCode: "page_not_blank" });
+      expect(listAvailableFontsAsync).toHaveBeenCalledTimes(2);
+      expect(mock.page.children).toEqual([existingRoot]);
+      expect(existingRoot.parent?.id).toBe(mock.page.id);
+    },
+  );
+
   it("re-reads the same attached root through the compiled UI/plugin bridge after transient geometry loss", async () => {
     const mock = createMockApi();
     const unrelated = mock.api.createFrame();

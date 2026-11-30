@@ -6,7 +6,8 @@ import {
   type PluginToUIMessage,
   type UIToPluginMessage,
 } from "../shared/messages";
-import { designProgramNativeRootRef } from "../shared/design-program";
+import { designProgramNativeRootRef, fingerprintDesignProgram } from "../shared/design-program";
+import { pr1NativeSmokeFixtureDigest, pr1NativeSmokeProgramMatchesFixture, pr1NativeSmokeRequiresFontReadiness } from "../shared/pr1-native-smoke-fixtures";
 import { FigmaToolStateDiagnosticSchema } from "../shared/figma-tools";
 import type { DesignSpec } from "../shared/schema";
 import type { MultiScreenSpec } from "../shared/multi-screen-schema";
@@ -15,9 +16,11 @@ import { collectFontRequirements, unavailableFontWarnings } from "./font-preflig
 import { createGenerationController } from "./generation-controller";
 import { createFigmaToolExecutor } from "./figma-tool-executor";
 import { renderDesignProgramLocal } from "./design-program-spike";
+import { PROGRAM_FINGERPRINT_KEY, PROGRAM_TASK_KEY } from "./design-program-geometry";
 import { handleChatTaskStorage } from "./chat-task-storage";
 import { checkpointHash, decodeChatTaskStorageMessage, traceCheckpoint } from "../shared/chat-checkpoint-wire";
-import { FW7_BUILD_ID } from "../shared/fw7-feature";
+import { FW7_BUILD_ID, PR1_NATIVE_SMOKE_ENABLED } from "../shared/fw7-feature";
+import { PERSIAN_FONT_FAMILIES } from "../shared/program-text";
 import { handleChatHistoryStorage } from "./chat-history-storage";
 import { handleModelPreferenceStorage } from "./model-preference-storage";
 import { handleDesignEnginePreferenceStorage } from "./design-engine-preference-storage";
@@ -44,8 +47,9 @@ function send(message: PluginToUIMessage, taskId?: string): void {
   const typed = message as PluginToUIMessage & { requestId?: string; taskId?: string; nativeRootNodeId?: string; success?: boolean; revision?: { hash: string; bytes: number } };
   const id = taskId ?? typed.taskId;
   const runId = id ?? typed.requestId ?? "plugin-unscoped";
-  if (["design-program-render-result", "task-native-inspection-result", "task-native-visual-capture-result", "task-native-visual-repair-result", "chat-task-result"].includes(message.type)) {
-    fw7Telemetry.record({ runId, ...(id ? { taskId: id } : {}), requestIdHash: fw7CorrelationHash(typed.requestId), rootNodeHash: fw7CorrelationHash(typed.nativeRootNodeId), boundary: "ui-plugin", kind: "bridge_response_sent", stage: message.type === "chat-task-result" ? "checkpoint" : "native", operation: message.type, result: typed.success === false ? "failed" : "received", ...(message.type === "chat-task-result" ? { checkpointRevisionHash: typed.revision?.hash, checkpointBytes: typed.revision?.bytes, counter: "checkpointAcksSent" as const } : { counter: "pluginResponsesSent" as const }) });
+  if (["pr1-native-smoke-preflight-result", "design-program-render-result", "task-native-inspection-result", "task-native-visual-capture-result", "task-native-visual-repair-result", "chat-task-result"].includes(message.type)) {
+    const preflight = message.type === "pr1-native-smoke-preflight-result";
+    fw7Telemetry.record({ runId, ...(id ? { taskId: id } : {}), requestIdHash: fw7CorrelationHash(typed.requestId), rootNodeHash: fw7CorrelationHash(typed.nativeRootNodeId), boundary: "ui-plugin", kind: "bridge_response_sent", stage: preflight ? "smoke_preflight" : message.type === "chat-task-result" ? "checkpoint" : "native", operation: message.type, result: typed.success === false ? "failed" : "received", ...(message.type === "chat-task-result" ? { checkpointRevisionHash: typed.revision?.hash, checkpointBytes: typed.revision?.bytes, counter: "checkpointAcksSent" as const } : { counter: "pluginResponsesSent" as const }) });
     if (message.type === "chat-task-result")
       fw7Telemetry.record({ runId, ...(id ? { taskId: id } : {}), requestIdHash: fw7CorrelationHash(typed.requestId), checkpointRevisionHash: typed.revision?.hash, checkpointBytes: typed.revision?.bytes, boundary: "checkpoint-owner", kind: "checkpoint_ack", stage: "checkpoint", operation: "chat-task-result", result: typed.success === false ? "failed" : "succeeded" });
   }
@@ -132,6 +136,11 @@ function activeDocumentId() {
   const fileId = figma.fileKey ?? figma.root.getPluginData("fad.document-id");
   return fileId ? `${fileId}-${figma.currentPage.id.replaceAll(":", "_")}` : undefined;
 }
+
+function isProtectedSmokeDocumentTitle(value: string): boolean {
+  const normalized = value.replace(/[–—]/gu, "-").replace(/\s+/gu, " ").trim().toLowerCase();
+  return normalized === "test shop - phase 1 storefront";
+}
 const designContext = createDesignContextController(figma, FW2_ENABLED, activeDocumentId);
 
 async function fontWarnings(input: DesignSpec | MultiScreenSpec): Promise<string[]> {
@@ -168,6 +177,142 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
       pluginBuildId: FW7_BUILD_ID,
       compatible,
     });
+    return;
+  }
+  if (rawMessage && typeof rawMessage === "object" && "type" in rawMessage &&
+      rawMessage.type === "pr1-native-smoke-preflight") {
+    const requestId = toolRequestId(rawMessage);
+    const runId = requestId ?? `pr1-preflight-${Date.now()}`;
+    const raw = rawMessage as Record<string, unknown>;
+    const phase = raw.phase === "protocol_probe" || raw.phase === "eligibility" || raw.phase === "font_readiness"
+      ? raw.phase : "request";
+    const stage = `smoke_preflight_${phase}`;
+    const requestStartedAt = Date.now();
+    const recordPreflight = (input: Omit<Parameters<typeof fw7Telemetry.record>[0], "runId" | "requestIdHash">) => fw7Telemetry.record({
+      ...input, runId, ...(requestId ? { requestIdHash: fw7CorrelationHash(requestId) } : {}),
+    });
+    recordPreflight({ boundary: "ui-plugin", kind: "bridge_request_received", stage,
+      operation: "pr1-native-smoke-preflight", result: "received", counter: "pluginRequestsReceived" });
+    const parsed = UIToPluginSchema.safeParse(rawMessage);
+    if (!parsed.success || parsed.data.type !== "pr1-native-smoke-preflight") {
+      recordPreflight({ boundary: "ui-plugin", kind: "bridge_request_received", stage,
+        operation: "pr1-native-smoke-preflight", result: "failed", reasonCode: "invalid_request" });
+      try {
+        figma.ui.postMessage({ type: "protocol-error", requestId, pluginBuildId: FW7_BUILD_ID,
+          message: "The native smoke preflight request was invalid." });
+        recordPreflight({ boundary: "ui-plugin", kind: "bridge_response_sent", stage,
+          operation: "protocol-error", result: "failed", reasonCode: "invalid_request", counter: "pluginResponsesSent" });
+      } catch {
+        recordPreflight({ boundary: "ui-plugin", kind: "bridge_response_sent", stage,
+          operation: "protocol-error", result: "failed", reasonCode: "error_response_dispatch_failed" });
+      }
+      return;
+    }
+    const request = parsed.data;
+    const responseStage = `smoke_preflight_${request.phase}`;
+    const compatible = request.uiBuildId === FW7_BUILD_ID;
+    const sendPreflightResponse = (response: PluginToUIMessage, failedReason?: string) => {
+      try {
+        figma.ui.postMessage(response);
+        recordPreflight({ boundary: "ui-plugin", kind: "bridge_response_sent", stage: responseStage,
+          operation: response.type, result: failedReason ? "failed" : "received", reasonCode: failedReason,
+          durationMs: Math.max(0, Date.now() - requestStartedAt), counter: "pluginResponsesSent" });
+      } catch {
+        recordPreflight({ boundary: "ui-plugin", kind: "bridge_response_sent", stage: responseStage,
+          operation: response.type, result: "failed", reasonCode: "response_dispatch_failed",
+          durationMs: Math.max(0, Date.now() - requestStartedAt) });
+      }
+    };
+    try {
+      const responseBase = {
+        type: "pr1-native-smoke-preflight-result" as const,
+        phase: request.phase,
+        requestId: request.requestId,
+        uiBuildId: request.uiBuildId,
+        pluginBuildId: FW7_BUILD_ID,
+        compatible,
+        smokeEnabled: PR1_NATIVE_SMOKE_ENABLED,
+      };
+      if (request.phase === "protocol_probe") {
+        const failedReason = !PR1_NATIVE_SMOKE_ENABLED ? "smoke_build_disabled" : !compatible ? "build_identity_mismatch" : undefined;
+        sendPreflightResponse(responseBase, failedReason);
+        return;
+      }
+      const documentTitle = String(figma.root.name ?? "").slice(0, 160);
+      const documentId = activeDocumentId() ?? "unidentified-document";
+      const page = figma.currentPage;
+      const pageId = page.id;
+      const pageName = String(page.name ?? "").slice(0, 160);
+      const protectedDocument = isProtectedSmokeDocumentTitle(documentTitle);
+      const pageIsEmpty = page.children.length === 0;
+      if (request.phase === "eligibility") {
+        const reasonCode = !PR1_NATIVE_SMOKE_ENABLED ? "smoke_disabled"
+          : !compatible ? "build_mismatch"
+            : documentId === "unidentified-document" ? "document_unidentified"
+              : documentId !== request.expectedDocumentId ? "document_scope_mismatch"
+                : protectedDocument ? "protected_document"
+                  : !pageIsEmpty ? "page_not_blank" : undefined;
+        sendPreflightResponse({ ...responseBase, phase: "eligibility", expectedDocumentId: request.expectedDocumentId!,
+          documentId, documentTitle, pageId, pageName, protectedDocument, pageIsEmpty, eligible: !reasonCode,
+          ...(reasonCode ? { reasonCode } : {}) }, reasonCode);
+        return;
+      }
+
+      const expectedDocumentId = request.expectedDocumentId!;
+      const expectedPageId = request.expectedPageId!;
+      const reasonCode = !PR1_NATIVE_SMOKE_ENABLED ? "smoke_disabled"
+        : !compatible ? "build_mismatch"
+          : documentId !== expectedDocumentId || pageId !== expectedPageId ? "target_changed"
+            : protectedDocument ? "protected_document"
+              : !pageIsEmpty ? "page_not_blank" : undefined;
+      if (reasonCode) {
+        sendPreflightResponse({ ...responseBase, phase: "font_readiness", expectedDocumentId, expectedPageId,
+          documentId, pageId, fixture: request.fixture!, fontStatus: "unknown", reasonCode }, reasonCode);
+        return;
+      }
+      if (!pr1NativeSmokeRequiresFontReadiness(request.fixture!)) {
+        sendPreflightResponse({ ...responseBase, phase: "font_readiness", expectedDocumentId, expectedPageId,
+          documentId, pageId, fixture: request.fixture!, fontStatus: "available" });
+        return;
+      }
+
+      const fontCheckStartedAt = Date.now();
+      recordPreflight({ boundary: "figma-api", kind: "native_api_call", stage: "smoke_preflight_font_readiness",
+        operation: "list_available_fonts_async", result: "started" });
+      let fontStatus: "available" | "unavailable" | "unknown" = "unknown";
+      let reason: "font_list_failed" | "persian_font_unavailable" | undefined;
+      let persianFontFamily: string | undefined;
+      try {
+        const available = await figma.listAvailableFontsAsync();
+        const families = new Set(available.map(({ fontName }) => fontName.family.toLowerCase()));
+        persianFontFamily = PERSIAN_FONT_FAMILIES.find((family) => families.has(family.toLowerCase()));
+        fontStatus = persianFontFamily ? "available" : "unavailable";
+        reason = persianFontFamily ? undefined : "persian_font_unavailable";
+        recordPreflight({ boundary: "figma-api", kind: "native_api_call", stage: "smoke_preflight_font_readiness",
+          operation: "list_available_fonts_async", result: "succeeded", durationMs: Math.max(0, Date.now() - fontCheckStartedAt),
+          observedCount: available.length, ...(reason ? { reasonCode: reason } : {}) });
+      } catch {
+        reason = "font_list_failed";
+        recordPreflight({ boundary: "figma-api", kind: "native_api_call", stage: "smoke_preflight_font_readiness",
+          operation: "list_available_fonts_async", result: "failed", durationMs: Math.max(0, Date.now() - fontCheckStartedAt),
+          reasonCode: reason });
+      }
+      sendPreflightResponse({ ...responseBase, phase: "font_readiness", expectedDocumentId, expectedPageId,
+        documentId, pageId, fixture: request.fixture!, fontStatus, ...(reason ? { reasonCode: reason } : {}),
+        ...(persianFontFamily ? { persianFontFamily } : {}) }, reason);
+    } catch {
+      recordPreflight({ boundary: "ui-plugin", kind: "bridge_request_received", stage: responseStage,
+        operation: "pr1-native-smoke-preflight", result: "failed", reasonCode: "preflight_handler_failed" });
+      try {
+        figma.ui.postMessage({ type: "protocol-error", requestId: request.requestId, pluginBuildId: FW7_BUILD_ID,
+          message: `Figma could not complete the native smoke ${request.phase} check.` });
+        recordPreflight({ boundary: "ui-plugin", kind: "bridge_response_sent", stage: responseStage,
+          operation: "protocol-error", result: "failed", reasonCode: "preflight_handler_failed", counter: "pluginResponsesSent" });
+      } catch {
+        recordPreflight({ boundary: "ui-plugin", kind: "bridge_response_sent", stage: responseStage,
+          operation: "protocol-error", result: "failed", reasonCode: "error_response_dispatch_failed" });
+      }
+    }
     return;
   }
   if (rawMessage && typeof rawMessage === "object" && "type" in rawMessage &&
@@ -233,6 +378,7 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
   }
   // Handshake handling above replies before schema-based operation dispatch.
   if (message.data.type === "plugin-runtime-handshake") return;
+  if (message.data.type === "pr1-native-smoke-preflight") return;
   if (message.data.type === "design-program-render-ack-confirm") {
     const confirmation = message.data;
     const pending = renderAckHeartbeats.get(confirmation.requestId);
@@ -293,6 +439,41 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
   }
   if (message.data.type === "design-program-render") {
     const request = message.data;
+    const smokeAuthorization = request.pr1NativeSmokeAuthorization;
+    if (smokeAuthorization) {
+      const fixtureMatches = smokeAuthorization.fixtureDigest === pr1NativeSmokeFixtureDigest(smokeAuthorization.fixture) &&
+        pr1NativeSmokeProgramMatchesFixture(smokeAuthorization.fixture, request.program) &&
+        request.program.id === `project-${request.taskId}`;
+      const targetPage = figma.currentPage;
+      const targetChildren = targetPage.children;
+      const receiptKey = `fad.program-root.v1:${request.taskId}:${request.program.screens[0]?.id}`;
+      const expectedResumeRoot = request.expectedRootNodeId
+        ? targetChildren.find((node) => node.id === request.expectedRootNodeId)
+        : undefined;
+      const blankOrExactResumeRoot = targetChildren.length === 0 || Boolean(request.expectedRootNodeId && targetChildren.length === 1 &&
+        expectedResumeRoot?.type === "FRAME" && expectedResumeRoot.getPluginData(PROGRAM_TASK_KEY) === request.taskId &&
+        expectedResumeRoot.getPluginData(PROGRAM_FINGERPRINT_KEY) === fingerprintDesignProgram(request.program) &&
+        targetPage.getPluginData(receiptKey) === expectedResumeRoot.id);
+      const scopeMatches = PR1_NATIVE_SMOKE_ENABLED && smokeAuthorization.version === "pr1-native-smoke-v1" &&
+        smokeAuthorization.disposableFileConfirmed === true && smokeAuthorization.expectedPageId === targetPage.id &&
+        request.documentId === activeDocumentId() && !isProtectedSmokeDocumentTitle(String(figma.root.name ?? "")) &&
+        blankOrExactResumeRoot;
+      if (!scopeMatches || !fixtureMatches) {
+        send({
+          type: "design-program-render-result", requestId: request.requestId, taskId: request.taskId,
+          ...(request.taskGeneration ? { taskGeneration: request.taskGeneration } : {}),
+          success: false, errorCode: !scopeMatches ? "pr1_smoke_scope_rejected" : "pr1_smoke_fixture_rejected",
+          uiBuildId: request.uiBuildId ?? "missing", pluginBuildId: FW7_BUILD_ID,
+          findings: [{ code: !scopeMatches ? "pr1_smoke_scope_rejected" : "pr1_smoke_fixture_rejected",
+            path: !scopeMatches ? "smoke.authorization" : "smoke.fixture",
+            message: !scopeMatches
+              ? "The authorized document or page changed, the smoke build is disabled, the target is protected, or the page is not blank or the same receipt-owned root could not be verified. No canvas write was started."
+              : "The fixture version or stable digest did not match the checked-in PR-1 native fixture. No canvas write was started.",
+            severity: "error" }],
+        });
+        return;
+      }
+    }
     const page = figma.currentPage;
     const pageId = page.id;
     const screenId = request.program.screens[0]?.id;

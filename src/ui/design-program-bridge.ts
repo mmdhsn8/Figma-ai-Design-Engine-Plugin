@@ -1,4 +1,4 @@
-import { NativeRenderAttachmentEvidenceSchema, PluginToUISchema, type NativeRenderAttachmentEvidence, type PluginToUIMessage, type UIToPluginMessage } from "../shared/messages";
+import { NativeRenderAttachmentEvidenceSchema, PluginToUISchema, type NativeRenderAttachmentEvidence, type PluginToUIMessage, type Pr1NativeSmokePreflightRequest, type Pr1NativeSmokePreflightResult, type UIToPluginMessage } from "../shared/messages";
 import { DESIGN_PROGRAM_LIMITS, designProgramNativeRootRef, DesignProgramV1Schema, fingerprintDesignProgram } from "../shared/design-program";
 import { FW2_FEATURE, ContextResultSchema, parseContextSnapshot, type ContextRead } from "../shared/design-context";
 import { requestedDesignContext } from "../shared/chat-generation";
@@ -9,6 +9,8 @@ import { FW7_BUILD_ID } from "../shared/fw7-feature";
 export type DesignProgramRenderRequest = Extract<UIToPluginMessage, { type: "design-program-render" }>;
 export type DesignProgramRenderResponse = Extract<PluginToUIMessage, { type: "design-program-render-result" }>;
 export type DesignProgramRenderProgress = Extract<PluginToUIMessage, { type: "design-program-render-progress" }>;
+export type Pr1NativeSmokePreflight = Pr1NativeSmokePreflightResult;
+export const PR1_NATIVE_SMOKE_PREFLIGHT_BUDGET_MS = 4_000;
 export type ContextResponse = Extract<PluginToUIMessage, { type: "design-context-result" }>;
 export type NativeRenderBridgeDiagnostic = {
   boundary: "ui_request_sent" | "ui_request_dispatched" | "ui_ack_received" | "ui_ack_validated" |
@@ -644,6 +646,103 @@ export function renderDesignProgramBridge(
       pageId: undefined, absoluteBudgetMs, maxLegalNodes: DESIGN_PROGRAM_LIMITS.nodes,
       checkpointState: "program_saved_before_dispatch", dispatchState: "sent" });
     reportBoundary({ boundary: "ui_request_dispatched", outcome: "completed", eventAtMs: Date.now(), elapsedMs: elapsed(), uiBuildId });
+  });
+}
+
+export function pr1NativeSmokePreflightBridge(request: Pr1NativeSmokePreflightRequest, signal?: AbortSignal,
+  timeoutMs = PR1_NATIVE_SMOKE_PREFLIGHT_BUDGET_MS): Promise<Pr1NativeSmokePreflight> {
+  const uiBuildId = (window as Window & { __fadBuildId?: string }).__fadBuildId ?? FW7_BUILD_ID;
+  const startedAt = Date.now();
+  const timeoutBudgetMs = Math.max(1, Math.min(PR1_NATIVE_SMOKE_PREFLIGHT_BUDGET_MS, Math.floor(timeoutMs)));
+  const stage = `smoke_preflight_${request.phase}`;
+  const recordPreflight = (kind: "bridge_dispatch" | "bridge_ack_received", result: "started" | "received" | "failed" | "cancelled",
+    reasonCode?: string, counter?: "uiPluginDispatches" | "uiPluginAcksReceived") => fw7Telemetry.record({
+    runId: request.requestId, requestIdHash: fw7CorrelationHash(request.requestId), boundary: "ui-plugin", kind,
+    stage, operation: "pr1-native-smoke-preflight", result,
+    durationMs: Math.max(0, Date.now() - startedAt), reasonCode, counter,
+  });
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (work: () => void) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener("message", receive);
+      signal?.removeEventListener("abort", cancel);
+      work();
+    };
+    const cancel = () => finish(() => {
+      recordPreflight("bridge_ack_received", "cancelled", "request_cancelled");
+      reject(new Error("The native smoke preflight was cancelled."));
+    });
+    const receive = (event: MessageEvent) => {
+      const raw = event.data?.pluginMessage;
+      if (!raw || typeof raw !== "object" || raw.requestId !== request.requestId) return;
+      if (event.source && event.source !== parent) {
+        return finish(() => {
+          recordPreflight("bridge_ack_received", "failed", "unexpected_message_source");
+          reject(new Error(`Figma returned a ${request.phase} response from an unexpected message source.`));
+        });
+      }
+      const parsed = PluginToUISchema.safeParse(raw);
+      if (!parsed.success) return finish(() => {
+        recordPreflight("bridge_ack_received", "failed", "invalid_correlated_response");
+        reject(new Error(`Figma returned an invalid correlated ${request.phase} response.`));
+      });
+      if (parsed.data.type === "protocol-error") return finish(() => {
+        recordPreflight("bridge_ack_received", "failed", "plugin_protocol_error");
+        reject(new Error(`Figma rejected the native smoke ${request.phase} request (plugin protocol error).`));
+      });
+      if (parsed.data.type !== "pr1-native-smoke-preflight-result") return finish(() => {
+        recordPreflight("bridge_ack_received", "failed", "unexpected_response_type");
+        reject(new Error(`Figma returned an unexpected response to the native smoke ${request.phase} request.`));
+      });
+      const result = parsed.data as Pr1NativeSmokePreflight;
+      if (result.phase !== request.phase) {
+        recordPreflight("bridge_ack_received", "failed", "unexpected_response_phase");
+        return;
+      }
+      if ((result.phase === "eligibility" && request.phase === "eligibility" &&
+            result.expectedDocumentId !== request.expectedDocumentId) ||
+          (result.phase === "font_readiness" && request.phase === "font_readiness" &&
+            (result.expectedDocumentId !== request.expectedDocumentId || result.expectedPageId !== request.expectedPageId ||
+              result.fixture !== request.fixture)))
+        return finish(() => {
+          recordPreflight("bridge_ack_received", "failed", "response_target_mismatch");
+          reject(new Error(`Figma returned a ${request.phase} response for a different target or fixture.`));
+        });
+      if (result.uiBuildId !== uiBuildId || result.pluginBuildId !== uiBuildId)
+        return finish(() => {
+          recordPreflight("bridge_ack_received", "failed", "build_identity_mismatch");
+          reject(new Error("The UI and plugin builds differ. Rebuild and reopen the development plugin before testing."));
+        });
+      const reasonCode = result.phase === "eligibility" && !result.eligible
+        ? result.reasonCode ?? "document_ineligible"
+        : result.phase === "font_readiness" && result.fontStatus !== "available"
+          ? result.reasonCode ?? `font_${result.fontStatus}`
+          : result.phase === "protocol_probe" && (!result.compatible || !result.smokeEnabled)
+            ? !result.compatible ? "build_identity_mismatch" : "smoke_build_disabled"
+            : undefined;
+      recordPreflight("bridge_ack_received", reasonCode ? "failed" : "received", reasonCode,
+        reasonCode ? undefined : "uiPluginAcksReceived");
+      finish(() => resolve(result));
+    };
+    const timer = window.setTimeout(() => finish(() => {
+      recordPreflight("bridge_ack_received", "failed", "response_timeout");
+      reject(new Error(`The native smoke ${request.phase.replaceAll("_", " ")} received no correlated plugin response within ${timeoutBudgetMs.toLocaleString("en-US")} ms; no canvas content was changed.`));
+    }), timeoutBudgetMs);
+    window.addEventListener("message", receive);
+    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal?.aborted) { cancel(); return; }
+    try {
+      recordPreflight("bridge_dispatch", "started", undefined, "uiPluginDispatches");
+      parent.postMessage({ pluginMessage: { ...request, uiBuildId } }, "*");
+    } catch {
+      finish(() => {
+        recordPreflight("bridge_dispatch", "failed", "post_message_failed");
+        reject(new Error("Figma could not receive the native smoke preflight request."));
+      });
+    }
   });
 }
 

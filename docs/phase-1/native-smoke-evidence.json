@@ -1,0 +1,300 @@
+{
+  "schemaVersion": "pr1-native-smoke-evidence-v1",
+  "phase": "Product Recovery / PR-1 — Native Renderer Foundation",
+  "implementation": "COMPLETE",
+  "offlineTests": "PASS",
+  "realFigmaDesktop": "BLOCKED_AT_PREFLIGHT",
+  "liveAttemptVerdict": "LIVE_BLOCKED",
+  "acceptance": "LIVE_BLOCKED",
+  "protectedDocument": {
+    "title": "Test Shop — Phase 1 Storefront",
+    "modified": false,
+    "liveDocumentOpened": false
+  },
+  "providerCallsInSmoke": {
+    "offlineFixtureRuns": 0,
+    "liveDesktop": "NOT_OBSERVED"
+  },
+  "builds": {
+    "buildIdentity": "git-a58f8015398a-32afa25b3f6642c4a98fca1ca786826e49aea7bc836b863abc6651465426899b",
+    "normalBuild": {
+      "command": "npm run build",
+      "status": "PASS",
+      "pr1SmokeFlag": "OFF",
+      "leftAsFinalDist": false
+    },
+    "optInSmokeBuild": {
+      "command": "npm run build:pr1-native-smoke",
+      "status": "PASS",
+      "pr1SmokeFlag": "ON",
+      "sameSourceBuildIdentity": true,
+      "currentDist": true,
+      "fw7Diagnostics": "ON"
+    },
+    "companion": {
+      "command": "npm run build:companion",
+      "status": "PASS",
+      "inSmokeExecutionPath": false
+    }
+  },
+  "fixtures": [
+    {
+      "id": "minimal",
+      "version": "pr1-native-smoke-v1",
+      "digest": "pr1v1-fbb1b75b1c4d2464",
+      "viewport": "390x844",
+      "scroll": "none",
+      "programNodeCount": 3,
+      "mockNativeOwnedNodeCount": 5,
+      "editableTextCount": 1,
+      "compiledBridgeRun": "MOCK_PASS"
+    },
+    {
+      "id": "persian-dashboard",
+      "version": "pr1-native-smoke-v1",
+      "digest": "pr1v1-c755016b4bd52176",
+      "viewport": "390x844",
+      "scroll": "vertical",
+      "programNodeCount": 66,
+      "mockNativeOwnedNodeCount": 68,
+      "editableTextCount": 30,
+      "compiledBridgeRun": "MOCK_PASS"
+    }
+  ],
+  "offlineBoundaries": {
+    "fixtureVersionAndDigest": "PASS",
+    "designProgramParserAndCompiler": "PASS",
+    "existingUniversalTaskOwner": "PASS",
+    "compiledUiPluginRenderDispatch": "MOCK_PASS",
+    "pluginControllerAndExistingNativeRenderer": "MOCK_PASS",
+    "rootOwnershipAndPageParent": "MOCK_PASS",
+    "renderAckSchemaAndCorrelation": "MOCK_PASS",
+    "nativeInspectionAndReadback": "MOCK_PASS",
+    "checkpointSaveReadbackAndRevision": "MOCK_PASS",
+    "zeroProviderCalls": "PASS",
+    "protectedTitlePreflightRejectsBeforeWrites": "MOCK_PASS",
+    "stagedProbeEligibilityAndFontReadiness": "MOCK_PASS",
+    "protocolProbeHasNoDocumentReadsOrFontCalls": "MOCK_PASS",
+    "blankPageEligibilityAndPreDispatchGuard": "MOCK_PASS",
+    "manifestRegistrationAndEmittedBuildIdentity": "PASS",
+    "normalBuildKeepsFeatureOff": "PASS"
+  },
+  "desktopBoundaries": {
+    "preflightRequestResponse": "HISTORICAL_FAILED_TIMEOUT",
+    "stagedPreflightDesktopRun": "NOT_RUN",
+    "loadedUiPluginBuildIds": "NOT_VERIFIED",
+    "fontAvailabilityAndPersianRendering": "NOT_RUN",
+    "nativeRootAndActualNodeIds": "NOT_OBSERVED",
+    "liveRenderAck": "NOT_OBSERVED",
+    "liveNativeReadback": "NOT_OBSERVED",
+    "liveCheckpointConfirmation": "NOT_OBSERVED",
+    "desktopTimings": "NOT_OBSERVED",
+    "userScreenshot": "OBSERVED_IN_DESKTOP_INSPECTION"
+  },
+  "stagedPreflightImplementation": {
+    "desktopRun": "NOT_RUN",
+    "protocol": "EXISTING_UIToPlugin/PluginToUI_MESSAGES_AND_FW7_DIAGNOSTICS",
+    "correlation": "Same requestId across sequential phase values; each UI listener validates phase and target echo.",
+    "overallTimeoutMs": 4000,
+    "deadlinePolicy": "One unchanged deadline shared by all phases; the active phase records the timeout.",
+    "phases": [
+      {
+        "phase": "protocol_probe",
+        "figmaDocumentOrPageReads": 0,
+        "fontApiCalls": 0,
+        "mutations": 0
+      },
+      {
+        "phase": "eligibility",
+        "checks": ["expected document identity", "protected title", "current page identity", "blank top-level page"],
+        "fontApiCalls": 0,
+        "mutations": 0
+      },
+      {
+        "phase": "font_readiness",
+        "onlyWhenRequiredByFixture": true,
+        "checkedInFixturesRequirePersianFont": true,
+        "api": "figma.listAvailableFontsAsync",
+        "rechecksDocumentPageAndBlankness": true
+      }
+    ],
+    "finalNativeDispatchRequiresBlankPageOrExactReceiptOwnedResumeRoot": true,
+    "automaticRetries": 0,
+    "timeoutChanged": false,
+    "historicalCauseResolved": false
+  },
+  "desktopSessionInspection": {
+    "method": "Read-only Windows window inventory and screenshot; no app input",
+    "figmaDesktopRunning": true,
+    "availableFigmaDesktopWindows": [
+      {
+        "title": "PR1 Native Smoke Test - Figma",
+        "userReportedDisposable": true,
+        "screenshotShowedPreflightTimeout": true,
+        "canvasChanged": false
+      }
+    ],
+    "authorizedBlankDisposableTarget": "USER_REPORTED_DISPOSABLE_TEST_FILE",
+    "loadedUiPluginIdentities": "NOT_VERIFIED",
+    "fixtureExecution": "NOT_RUN",
+    "reason": "The UI timed out during preflight before any fixture task or canvas write. Test Shop was not opened."
+  },
+  "livePreflightIncident": {
+    "verdict": "LIVE_BLOCKED",
+    "userReportedResult": "BLOCKED — The native smoke preflight timed out; no canvas content was changed.",
+    "repeatedAfterPluginReload": true,
+    "taskData": "No task data for this chat",
+    "lastProvenBoundary": "UI reached the preflight timeout handler; by source control flow, parent.postMessage did not throw synchronously.",
+    "firstMissingObservableBoundary": "No correlated pr1-native-smoke-preflight-result was observed by the UI bridge within 4,000 ms.",
+    "pluginRequestReceipt": "NOT_OBSERVED",
+    "fontListApiStartOrCompletion": "NOT_OBSERVED",
+    "pluginResponseDispatch": "NOT_OBSERVED",
+    "responseValidation": "NOT_OBSERVED",
+    "requestId": "NOT_AVAILABLE_FROM_CURRENT_DESKTOP_EVIDENCE",
+    "exactDesktopCause": "NOT_CONFIRMED_WITH_AVAILABLE_LIVE_RUNTIME_EVIDENCE",
+    "canvasWrites": 0
+  },
+  "mockEvidence": {
+    "nativeRootIds": "Synthetic mock IDs were exercised but are not reported as Figma Desktop IDs.",
+    "renderAck": "Both fixture runs produced schema-valid, correlated success responses in the emitted plugin mock.",
+    "readback": "Both fixture runs verified the owned root, page parent, editable text and native readback revision through the production task owner.",
+    "checkpoint": "Both fixture runs confirmed checkpoint writes/readbacks and final revision consistency through the emitted UI bridge mock.",
+    "compiledHappyPathCommand": "$env:FAD_EXPECT_PR1_NATIVE_SMOKE_BUILD='1'; npx vitest run tests/plugin-runtime-compatibility.test.ts --maxWorkers=1",
+    "compiledHappyPathResult": "8 passed, including both fixtures and the compiled preflight happy/error response paths.",
+    "compiledTestRunnerDurationMs": 14500,
+    "compiledPreflightEvents": [
+      "protocol_probe: UI bridge_dispatch -> plugin bridge_request_received -> plugin bridge_response_sent -> UI bridge_ack_received",
+      "eligibility: UI bridge_dispatch -> plugin bridge_request_received -> read-only eligibility result -> plugin bridge_response_sent -> UI bridge_ack_received",
+      "font_readiness: UI bridge_dispatch -> plugin bridge_request_received -> list_available_fonts_async started/succeeded -> plugin bridge_response_sent -> UI bridge_ack_received",
+      "simulated hung font list: plugin receipt/API started -> UI response_timeout at font_readiness; no response fabricated"
+    ],
+    "compiledProtocolError": "Correlated protocol errors are returned with the expected phase failure instead of being discarded until timeout.",
+    "compiledNonblankPageGuard": "Eligibility blocks a nonblank page and preserves its existing mock root; native dispatch repeats the empty-page guard.",
+    "compiledOwnedRootResume": "An existing smoke root is admitted only as the sole page child with matching expected root ID, task identity, program fingerprint, and page receipt; the emitted renderer reconciles it without creating nodes.",
+    "compiledTestCountUnchanged": true,
+    "visualDesktopClaim": false
+  },
+  "priorRendererDefectFixed": {
+    "status": "PASS",
+    "description": "A successful native readback geometry revision (v1-...) was being written into a task trace receiptId field whose schema requires a render receipt (nrr-...). The trace now stores the render receipt and geometry revision in their matching fields, allowing the verified task checkpoint to parse and complete."
+  },
+  "preflightCauseAssessment": {
+    "confirmedDesktopCause": false,
+    "possibleAwaitedBoundary": "The historical combined preflight awaited figma.listAvailableFontsAsync before sending its only response. The staged build now confines this API to font_readiness; no live run has established whether it caused the historical timeout.",
+    "otherUnresolvedBoundaries": ["UI-to-plugin request delivery", "plugin message handler completion", "Figma response dispatch", "response event source/correlation"],
+    "doNotInfer": "A passing mock bundle test does not establish which boundary failed in the reported Desktop run."
+  },
+  "verificationCommands": [
+    {
+      "command": "npm test -- --maxWorkers=1",
+      "status": "NOT_RERUN_AFTER_STAGED_PREFLIGHT_CHANGE",
+      "result": "The full suite passed before the staged preflight edits. It was not rerun to keep verification scoped to the existing PR-1 regression paths."
+    },
+    {
+      "command": "npx vitest run tests/pr1-native-smoke.test.ts --maxWorkers=1",
+      "status": "PASS",
+      "result": "4 passed."
+    },
+    {
+      "command": "npm run verify:phase5",
+      "status": "NOT_RERUN_AFTER_STAGED_PREFLIGHT_CHANGE",
+      "result": "Earlier PR-1 baseline verification only; the staged preflight change is verified by the opt-in build, focused compiled compatibility test, typecheck, and lint below."
+    },
+    {
+      "command": "npm run build:pr1-native-smoke",
+      "status": "PASS",
+      "result": "Opt-in UI/plugin bundles built with FW7 diagnostics enabled."
+    },
+    {
+      "command": "$env:FAD_EXPECT_PR1_NATIVE_SMOKE_BUILD='1'; npx vitest run tests/plugin-runtime-compatibility.test.ts --maxWorkers=1",
+      "status": "PASS",
+      "result": "8 passed against emitted plugin and Vite-compiled UI bridge bundles; includes staged probe/eligibility/font response, protocol error, font-stage timeout, protected target, two blank fixture pages, mock only."
+    },
+    {
+      "command": "$env:FAD_EXPECT_PR1_NATIVE_SMOKE_BUILD='1'; npx vitest run tests/plugin-runtime-compatibility.test.ts tests/pr1-native-smoke.test.ts --maxWorkers=1",
+      "status": "PASS",
+      "result": "12 existing tests passed. No test cases were added; existing PR-1 coverage was extended."
+    },
+    {
+      "command": "npm run typecheck",
+      "status": "PASS"
+    },
+    {
+      "command": "npm run lint",
+      "status": "PASS"
+    },
+    {
+      "command": "git diff --check",
+      "status": "PASS",
+      "result": "No whitespace errors; Git reported existing LF-to-CRLF working-copy notices."
+    }
+  ],
+  "changedFiles": [
+    {
+      "path": "package.json",
+      "summary": "Adds the explicit opt-in PR-1 native smoke build command."
+    },
+    {
+      "path": "scripts/build.mjs",
+      "summary": "Clears the smoke flag for normal builds; the explicit smoke build enables the flag and existing FW7 diagnostics."
+    },
+    {
+      "path": "src/shared/fw7-feature.ts",
+      "summary": "Defines the default-off, versioned PR-1 build flag."
+    },
+    {
+      "path": "src/shared/pr1-native-smoke-fixtures.ts",
+      "summary": "Adds deterministic minimal and Persian dashboard fixtures, canonical digests, expected structure, native-content matching, and fixture-specific font-readiness requirement."
+    },
+    {
+      "path": "src/shared/messages.ts",
+      "summary": "Defines strict correlated phase fields for protocol probe, read-only eligibility, and fixture font readiness on the existing message channel."
+    },
+    {
+      "path": "src/shared/chat-task.ts",
+      "summary": "Stores bounded smoke metadata in the existing ChatTask and sanitized diagnostics path."
+    },
+    {
+      "path": "src/ui/pr1-native-smoke.ts",
+      "summary": "Seeds a validated fixture program and plan into the existing Universal task owner without model planning or composition."
+    },
+    {
+      "path": "src/ui/App.tsx",
+      "summary": "Adds the developer-only Activity & Diagnostics controls, staged read-only preflight, fixture-specific font check, and per-run explicit confirmation."
+    },
+    {
+      "path": "src/ui/workspace-detail-view.tsx",
+      "summary": "Shows the developer entrypoint only in the opt-in diagnostics surface."
+    },
+    {
+      "path": "src/ui/design-program-bridge.ts",
+      "summary": "Runs each staged preflight phase through the existing correlated bridge and records phase-specific dispatch, ACK, error, and timeout evidence."
+    },
+    {
+      "path": "src/plugin/main.ts",
+      "summary": "Separates no-document protocol probe, read-only blank-page eligibility, and target-revalidated font readiness; records phase errors/responses and checks blank targets or exact receipt-owned Resume roots before native dispatch."
+    },
+    {
+      "path": "src/ui/universal-design-task.ts",
+      "summary": "Fixes the verified render receipt versus geometry revision field mismatch that previously invalidated the completed readback checkpoint."
+    },
+    {
+      "path": "tests/pr1-native-smoke.test.ts",
+      "summary": "Covers stable fixtures, parser/compiler validation, both production renderer mock paths, readback, checkpoints and unrelated sentinel preservation."
+    },
+    {
+      "path": "tests/plugin-runtime-compatibility.test.ts",
+      "summary": "Extends existing compiled bundle coverage for staged probe/eligibility/font phases, timeout/error correlation, blank-page preservation, exact owned-root Resume, and both fixtures on separate blank pages."
+    },
+    {
+      "path": "docs/phase-1/native-renderer-foundation.md",
+      "summary": "Documents the verified owner/dependency map, safety gates, Desktop procedure and Phase 2 handoff."
+    },
+    {
+      "path": "docs/phase-1/native-smoke-evidence.json",
+      "summary": "Records offline evidence and the separate NOT_RUN Desktop gates without synthetic live identifiers."
+    }
+  ],
+  "desktopBlocker": "The read-only preflight timed out in the user-reported disposable file. The available Desktop screenshot does not expose plugin request receipt, awaited font-list status, or response dispatch; the exact Desktop cause remains unconfirmed. Test Shop and canvas content were not modified.",
+  "phase2": "NOT_STARTED"
+}
