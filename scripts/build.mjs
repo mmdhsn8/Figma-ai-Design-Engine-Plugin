@@ -17,19 +17,18 @@ const pr2SemanticCompilerBuildMarker = pr2SemanticCompilerEnabled
   ? "semantic-screen-compiler/v1"
   : "";
 const pr4ProfessionalVisualBuildMarker = pr4ProfessionalVisualEnabled ? "pr4-professional-visual-v1" : "";
-const viteEnv = {
-  ...process.env,
-  VITE_FW7_BUILD_ID: computeBuildIdentity(root, {
-    ...process.env,
-    VITE_PR2_SEMANTIC_COMPILER: pr2SemanticCompilerBuildMarker,
-    VITE_PR4_PROFESSIONAL_VISUAL: pr4ProfessionalVisualBuildMarker,
-  }),
+const buildEnvironment = {
   VITE_FW7_DIAGNOSTICS: pr1NativeSmokeEnabled
     ? "fw7-diagnostics-v1"
     : (process.env.VITE_FW7_DIAGNOSTICS ?? ""),
   VITE_PR1_NATIVE_SMOKE: pr1NativeSmokeEnabled ? "pr1-native-smoke-v1" : "",
   VITE_PR2_SEMANTIC_COMPILER: pr2SemanticCompilerBuildMarker,
   VITE_PR4_PROFESSIONAL_VISUAL: pr4ProfessionalVisualBuildMarker,
+};
+const viteEnv = {
+  ...process.env,
+  ...buildEnvironment,
+  VITE_FW7_BUILD_ID: computeBuildIdentity(root, { ...process.env, ...buildEnvironment }),
 };
 
 function runVite(config) {

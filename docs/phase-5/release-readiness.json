@@ -1,0 +1,82 @@
+{
+  "schemaVersion": "pr5-release-readiness-v1",
+  "inspectionDate": "2026-12-03",
+  "repository": {
+    "branch": "main",
+    "head": "d03846db19ce8930159bb06f4f649db8909dfb88",
+    "initialWorktree": "clean",
+    "manifest": "manifest.json",
+    "pluginArtifact": "dist/plugin.js",
+    "uiArtifact": "dist/ui.html",
+    "registeredManifestPath": "C:\\Users\\rayan-it\\Desktop\\figma ai engine v2\\Figma Plugin Updated\\manifest.json"
+  },
+  "build": {
+    "onDiskIdentity": "git-d03846db19ce-504701db7c02a3320a870382f98aff5a7f70340f7458422e50bf4772335b2aa0",
+    "features": {
+      "pr1NativeSmoke": false,
+      "pr2SemanticCompiler": false,
+      "pr4ProfessionalVisual": false
+    },
+    "activeDesktopUiIdentity": "NOT_OBSERVED",
+    "activeDesktopPluginIdentity": "NOT_OBSERVED"
+  },
+  "verdict": "RELEASE CANDIDATE — LIVE BLOCKED",
+  "provider": {
+    "realProviderStatus": "NOT_RUN",
+    "authorizedSessionObserved": false,
+    "paidCalls": 0,
+    "reason": "No live provider session or spending approval was confirmed."
+  },
+  "desktop": {
+    "status": "NOT_OBSERVED",
+    "authorizedDisposableTarget": "NOT_PROVIDED",
+    "protectedDocumentTouched": false,
+    "liveRootIds": [],
+    "liveAck": "NOT_OBSERVED",
+    "liveReadback": "NOT_OBSERVED",
+    "liveCheckpoint": "NOT_OBSERVED"
+  },
+  "gates": [
+    { "id": "A", "status": "BLOCKED", "reason": "Awaiting Figma Desktop and an authorized blank disposable target; no new correlated probe was run.", "evidence": ["P5-DESKTOP-01"] },
+    { "id": "B", "status": "BLOCKED", "reason": "Gate A has not passed; native render was not run live.", "evidence": ["P5-PR1-MOCK-01"] },
+    { "id": "C", "status": "BLOCKED", "reason": "Gates A and B have not passed; no native Persian visual/font review exists.", "evidence": ["P5-PR1-MOCK-01"] },
+    { "id": "D", "status": "BLOCKED", "reason": "Awaiting Gates A–C; mock HUG geometry discrepancy remains unclassified.", "evidence": ["docs/phase-4/professional-visual-engine.md"] },
+    { "id": "E", "status": "BLOCKED", "reason": "No real provider authorization/session or live Desktop target.", "evidence": ["P5-COMPILED-01"] },
+    { "id": "F", "status": "BLOCKED", "reason": "Multi-screen and recovery evidence is mock-only; no live interruption/Resume run.", "evidence": ["P5-FULL-01"] },
+    { "id": "G", "status": "BLOCKED", "reason": "Static gallery inspected; real Figma visual acceptance and HUG classification are missing.", "evidence": ["P5-STATIC-01"] }
+  ],
+  "offlineValidation": {
+    "fullTest": { "command": "npm test", "result": "PASS", "filesPassed": 54, "testsPassed": 925, "testsSkipped": 2 },
+    "phase5Integration": { "command": "npm run verify:phase5", "result": "PASS", "testsPassed": 6, "testsSkipped": 2 },
+    "defaultBuild": { "command": "npm run verify:pr2-build", "result": "PASS", "pr2": "OFF", "pr4": "OFF" },
+    "pr2OptInBuild": { "command": "npm run verify:pr2-opt-in", "result": "PASS", "pr2": "ON", "pr4": "OFF" },
+    "pr4OptInBuild": { "command": "npm run verify:pr4-opt-in", "result": "PASS", "pr2": "ON", "pr4": "ON" },
+    "pr1MockSmoke": { "command": "npm run build:pr1-native-smoke + focused PR-1 tests", "result": "PASS", "testsPassed": 12, "testsSkipped": 0, "provenance": "MOCK" },
+    "typecheck": { "command": "npm run typecheck -- --pretty false", "result": "PASS" },
+    "lint": { "command": "npm run lint", "result": "PASS" },
+    "diffCheck": { "command": "git diff --check", "result": "PASS" }
+  },
+  "buildIdentityRegression": {
+    "before": "Default-off and PR-1 smoke builds both emitted git-d03846db19ce-cf5bd3d2561cd2d7449f1ef5e5dd4d68d9144426e5f0b498861fad44217e969e.",
+    "after": {
+      "defaultOff": "git-d03846db19ce-504701db7c02a3320a870382f98aff5a7f70340f7458422e50bf4772335b2aa0",
+      "pr1Smoke": "git-d03846db19ce-7b599d9b76877f49e6d0e612f61f322f0d2ebe0357f96eb509d99bcd5ecc99e1"
+    },
+    "result": "PASS — build IDs now fingerprint diagnostics and existing PR-1/PR-2/PR-4 compile markers."
+  },
+  "knownBlockers": [
+    "No Figma Desktop runtime or authorized blank disposable target was available for Gate A.",
+    "Historical PR-1 first missing event was a correlated preflight result within 4,000 ms; root cause remains unconfirmed.",
+    "PR-4 mock HUG discrepancy is unclassified without the required real Desktop comparison.",
+    "No authorized real provider flow was run.",
+    "Static gallery preview does not prove Figma typography, geometry, editability, accessibility, or live visual quality."
+  ],
+  "safety": {
+    "testShopTouched": false,
+    "canvasMutationOrDeletion": false,
+    "historyOrCheckpointLoss": false,
+    "providerCredentialsExposed": false,
+    "commitMade": false,
+    "pushMade": false
+  }
+}

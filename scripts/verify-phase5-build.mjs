@@ -8,7 +8,13 @@ import { verifyBuildIdentityRegression } from "./verify-build-identity.mjs";
 
 const root = new URL("../", import.meta.url);
 const rootPath = fileURLToPath(root);
-const buildId = computeBuildIdentity(rootPath);
+const buildId = computeBuildIdentity(rootPath, {
+  ...process.env,
+  VITE_FW7_DIAGNOSTICS: process.env.VITE_FW7_DIAGNOSTICS ?? "",
+  VITE_PR1_NATIVE_SMOKE: "",
+  VITE_PR2_SEMANTIC_COMPILER: "",
+  VITE_PR4_PROFESSIONAL_VISUAL: "",
+});
 process.env.FW7_BUILD_ID = buildId;
 process.env.FW7_DIAGNOSTICS = "fw7-diagnostics-v1";
 const [{ createCompanionServer, readCompletedResponse }, { createDraftStore }, { createDesignPlan, normalizeGeneratedDesignResponse }, { fw7Telemetry }, { CHAT_FUNCTION_TOOLS, UNIVERSAL_MODEL_CONTRACT_VERSION, UNIVERSAL_REPAIR_RESPONSE_CONTRACT, UNIVERSAL_COMPOSE_RESPONSE_CONTRACT, parseUniversalProviderResponse }] = await Promise.all([

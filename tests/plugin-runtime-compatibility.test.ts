@@ -1259,7 +1259,7 @@ describe("Figma main sandbox runtime compatibility", () => {
       const durable = [...storage.entries()];
       const writes = figma.clientStorage.setAsync.mock.calls.length;
       const secret = "fixture-private-content-must-not-be-logged";
-      const malformed = { ...shop, prompt: secret, projectPlan: { ...planned.plan, viewport: { ...planned.plan.viewport, width: 401 } } };
+      const malformed = { ...shop, prompt: secret, projectPlan: { ...planned.plan, viewport: { ...planned.plan.viewport, width: 431 } } };
       const badJson = checkpointJson(malformed);
       const truncated = badJson.slice(0, -1);
       await request({ type: "chat-task-save", requestId: "vm-shop-truncated", ...scope, taskJson: truncated, revision: checkpointRevision(truncated) });

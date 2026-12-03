@@ -15,10 +15,24 @@ const plugin = await readFile(resolve(root, "dist/plugin.js"), "utf8");
 const semanticBuildId = (enabled, professionalVisual = false) =>
   computeBuildIdentity(root, {
     ...process.env,
+    VITE_FW7_DIAGNOSTICS: process.env.VITE_FW7_DIAGNOSTICS ?? "",
+    VITE_PR1_NATIVE_SMOKE: "",
     VITE_PR2_SEMANTIC_COMPILER: enabled ? "semantic-screen-compiler/v1" : "",
     VITE_PR4_PROFESSIONAL_VISUAL: professionalVisual ? "pr4-professional-visual-v1" : "",
   });
 const buildId = semanticBuildId(expectSemanticEnabled, expectProfessionalVisualEnabled);
+const pr1SmokeBuildId = computeBuildIdentity(root, {
+  ...process.env,
+  VITE_FW7_DIAGNOSTICS: "fw7-diagnostics-v1",
+  VITE_PR1_NATIVE_SMOKE: "pr1-native-smoke-v1",
+  VITE_PR2_SEMANTIC_COMPILER: "",
+  VITE_PR4_PROFESSIONAL_VISUAL: "",
+});
+assert.notEqual(
+  pr1SmokeBuildId,
+  semanticBuildId(false, false),
+  "PR-1 smoke and default-off bundles must not share a build identity.",
+);
 assert.notEqual(
   semanticBuildId(true, false),
   semanticBuildId(false, false),
