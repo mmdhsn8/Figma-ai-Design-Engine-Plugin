@@ -7,19 +7,27 @@ import { computeBuildIdentity } from "./build-identity.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const expectSemanticEnabled = process.argv.includes("--semantic-enabled");
+const expectProfessionalVisualEnabled = process.argv.includes("--professional-visual-enabled");
+assert.ok(!expectProfessionalVisualEnabled || expectSemanticEnabled, "PR-4 requires PR-2 semantic compilation.");
 const manifest = JSON.parse(await readFile(resolve(root, "manifest.json"), "utf8"));
 const ui = await readFile(resolve(root, "dist/ui.html"), "utf8");
 const plugin = await readFile(resolve(root, "dist/plugin.js"), "utf8");
-const semanticBuildId = (enabled) =>
+const semanticBuildId = (enabled, professionalVisual = false) =>
   computeBuildIdentity(root, {
     ...process.env,
     VITE_PR2_SEMANTIC_COMPILER: enabled ? "semantic-screen-compiler/v1" : "",
+    VITE_PR4_PROFESSIONAL_VISUAL: professionalVisual ? "pr4-professional-visual-v1" : "",
   });
-const buildId = semanticBuildId(expectSemanticEnabled);
+const buildId = semanticBuildId(expectSemanticEnabled, expectProfessionalVisualEnabled);
 assert.notEqual(
-  semanticBuildId(true),
-  semanticBuildId(false),
+  semanticBuildId(true, false),
+  semanticBuildId(false, false),
   "PR-2 opt-in and default-off bundles must not share a build identity.",
+);
+assert.notEqual(
+  semanticBuildId(true, true),
+  semanticBuildId(true, false),
+  "PR-4 and PR-2-only bundles must not share a build identity.",
 );
 assert.equal(manifest.main, "dist/plugin.js", "Manifest must load the verified plugin bundle.");
 assert.equal(manifest.ui, "dist/ui.html", "Manifest must load the verified UI bundle.");
@@ -51,6 +59,13 @@ else
     "The normal production UI bundle must resolve the semantic compiler flag to false.",
   );
 
+const professionalVisualFlagMarker = ui.match(/pr4ProfessionalVisual.{0,80}/u)?.[0] ?? "";
+if (expectProfessionalVisualEnabled)
+  assert.match(professionalVisualFlagMarker, /!0|true/u, "The opted-in UI bundle must resolve the PR-4 flag to true.");
+else
+  assert.match(professionalVisualFlagMarker, /!1|false/u, "The default UI bundle must resolve the PR-4 flag to false.");
+assert.ok(ui.includes("semantic-screen-compiler/v2-professional"), "The UI bundle must contain the pinned professional compiler implementation.");
+
 const contracts = await import(
   pathToFileURL(resolve(root, "dist-companion/shared/chat-tools.js")).href
 );
@@ -65,6 +80,8 @@ const expectedProviderParameters = (schema) => {
 for (const [toolName, schema] of [
   ["compose_semantic_screen_v1", contracts.ComposeSemanticScreenActionSchema],
   ["repair_semantic_screen_v1", contracts.RepairSemanticScreenActionSchema],
+  ["compose_semantic_screen_v2", contracts.ComposeProfessionalVisualScreenActionSchema],
+  ["repair_semantic_screen_v2", contracts.RepairProfessionalVisualScreenActionSchema],
 ]) {
   const providerTool = contracts.CHAT_FUNCTION_TOOLS.find(({ name }) => name === toolName);
   assert.ok(providerTool, `Compiled Companion must register ${toolName}.`);
@@ -119,6 +136,14 @@ assert.deepEqual(
   contracts.chatFunctionToolsForState("UNIVERSAL_SEMANTIC_REPAIR").map(({ name }) => name),
   ["repair_semantic_screen_v1"],
 );
+assert.deepEqual(
+  contracts.chatFunctionToolsForState("UNIVERSAL_SEMANTIC_V2_COMPOSING").map(({ name }) => name),
+  ["compose_semantic_screen_v2"],
+);
+assert.deepEqual(
+  contracts.chatFunctionToolsForState("UNIVERSAL_SEMANTIC_V2_REPAIR").map(({ name }) => name),
+  ["repair_semantic_screen_v2"],
+);
 
 const spec = {
   version: 1,
@@ -164,5 +189,5 @@ assert.deepEqual(
 );
 
 console.log(
-  `PR-2 compiled build verified: ${buildId}; manifest=compatible; semanticCompiler=${expectSemanticEnabled ? "enabled" : "disabled"}; Companion contract/parser compatible; rendererOwnedLayoutPropertyOccurrences=${legacyRendererFieldOccurrences}->${semanticRendererFieldOccurrences}; no provider request sent.`,
+  `PR-2/PR-4 compiled build verified: ${buildId}; manifest=compatible; semanticCompiler=${expectSemanticEnabled ? "enabled" : "disabled"}; professionalVisual=${expectProfessionalVisualEnabled ? "enabled for new tasks" : "default-off"}; Companion contract/parser compatible; rendererOwnedLayoutPropertyOccurrences=${legacyRendererFieldOccurrences}->${semanticRendererFieldOccurrences}; no provider request sent.`,
 );

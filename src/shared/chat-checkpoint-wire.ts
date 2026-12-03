@@ -44,7 +44,7 @@ const diagnosticFields = new Set([
   "revision", "hash", "bytes", "version", "status", "lifecycle", "projectPlan",
   "projectPlanFingerprint", "semanticCompilerMode", "universalManifest", "universalScreens", "universalMetrics",
   "traceEvents", "fingerprint", "platform", "viewport", "preset", "width", "height",
-  "screens", "screenId", "stages", "program", "semanticSpec", "compilerVersion", "compilerDigest", "semanticBlockCount", "findings", "pending", "recent", "root", "children",
+  "screens", "screenId", "stages", "program", "semanticSpec", "compilerVersion", "compilerDigest", "semanticBlockCount", "visualVariants", "findings", "pending", "recent", "root", "children",
   "action", "functionCall", "arguments", "brandKit", "designSkills", "visualLanguageV1",
 ]);
 

@@ -100,7 +100,7 @@ export type DesignProgramNode =
   | (DesignProgramNodeBase & { type: "image"; asset: { source: "placeholder" | "user-approved-brand-kit" | "authorized-existing-file"; label: string; assetRef?: string; verified?: boolean; authorized?: boolean } });
 
 const viewportSchema = z.discriminatedUnion("preset", [
-  z.object({ preset: z.literal("mobile"), width: z.literal(390), height: z.literal(844) }).strict(),
+  z.object({ preset: z.literal("mobile"), width: z.number().int().min(320).max(430), height: z.number().int().min(568).max(1_200) }).strict(),
   z.object({ preset: z.literal("desktop"), width: z.literal(1440), height: z.literal(900) }).strict(),
   z.object({ preset: z.literal("custom"), width: z.number().finite().min(320).max(4_000), height: z.number().finite().min(320).max(4_000) }).strict(),
 ]);

@@ -1,9 +1,10 @@
 import { DesignProgramV1Schema, designProgramNativeRootRef, normalizeDesignProgramLayout, parseDesignProgram, type DesignProgramV1 } from "../shared/design-program";
 import { compileDesignProgram } from "../shared/design-program-adapter";
 import { auditDesignProgramContrast, normalizeDesignProgramContrast } from "../shared/design-program-quality";
-import { ChatFunctionCallSchema, PersistedChatFunctionCallSchema, MAX_CHAT_PROVIDER_INPUT_BYTES, UNIVERSAL_CONTEXT_PREFIX, UNIVERSAL_COMPOSE_RESPONSE_CONTRACT, UNIVERSAL_MODEL_CONTRACT_VERSION, UNIVERSAL_PLAN_RESPONSE_CONTRACT, UNIVERSAL_REPAIR_RESPONSE_CONTRACT, SEMANTIC_SCREEN_RESPONSE_CONTRACT, SEMANTIC_SCREEN_REPAIR_RESPONSE_CONTRACT, missingStructuredChatCall, type ChatFunctionCall, type ChatLifecycleState, type ChatInputItem } from "../shared/chat-tools";
+import { ChatFunctionCallSchema, PersistedChatFunctionCallSchema, MAX_CHAT_PROVIDER_INPUT_BYTES, UNIVERSAL_CONTEXT_PREFIX, UNIVERSAL_COMPOSE_RESPONSE_CONTRACT, UNIVERSAL_MODEL_CONTRACT_VERSION, UNIVERSAL_PLAN_RESPONSE_CONTRACT, UNIVERSAL_REPAIR_RESPONSE_CONTRACT, SEMANTIC_SCREEN_RESPONSE_CONTRACT, SEMANTIC_SCREEN_REPAIR_RESPONSE_CONTRACT, PROFESSIONAL_VISUAL_SCREEN_RESPONSE_CONTRACT, PROFESSIONAL_VISUAL_SCREEN_REPAIR_RESPONSE_CONTRACT, missingStructuredChatCall, type ChatFunctionCall, type ChatLifecycleState, type ChatInputItem } from "../shared/chat-tools";
 import { isClearCreateRequest, isExplicitCanvasRequest, parseChatGenerationIntent, requestedDesignContext } from "../shared/chat-generation";
 import { resolveBrandKitTokens } from "../shared/brand-kit";
+import { applyProfessionalVisualTokenPolicy } from "../shared/professional-visual-policy";
 import { CHAT_TASK_MAX_BYTES, CHAT_TASK_MAX_VALIDATION_CORRECTIONS, ChatTaskSchema, type ChatTask } from "../shared/chat-task";
 import { utf8Bytes } from "../shared/generation-limits";
 import { chatAbortOrigin, isChatAbortOrigin } from "../shared/chat-cancellation";
@@ -27,7 +28,7 @@ import { NativeRenderBridgeError, type ContextResponse, type DesignProgramRender
 import { CONTEXT_PRECEDENCE, plannerDesignContext, type ContextTicket } from "../shared/design-context";
 import { FW4_GEOMETRY_ENABLED, FW4_GEOMETRY_FEATURE, projectNativeLayoutExpectations } from "../shared/fw4-geometry";
 import { FW5_VISUAL_QA_ENABLED, FW5_VISUAL_REVIEW_MODE } from "../shared/fw5-visual-qa-feature";
-import { compileSemanticScreen, SEMANTIC_SCREEN_COMPILER_VERSION, type SemanticCompileResult, type SemanticScreenSpecV1 } from "../shared/semantic-screen";
+import { compileSemanticScreen, compileProfessionalVisualScreen, SEMANTIC_SCREEN_COMPILER_VERSION, PROFESSIONAL_VISUAL_COMPILER_VERSION, PROFESSIONAL_VISUAL_POLICY_VERSION, PROFESSIONAL_VISUAL_SPEC_VERSION, PROFESSIONAL_VISUAL_TOKEN_PRECEDENCE_VERSION, type SemanticCompileResult, type SemanticScreenSpecV1, type ProfessionalVisualScreenSpecV2 } from "../shared/semantic-screen";
 import {
   FW5_VISUAL_CAPTURE_LIMITS,
   runVisualReviewerV1,
@@ -137,23 +138,25 @@ function pinnedContext(task: ChatTask): Record<string, unknown> {
 function planRequestContext(task: ChatTask): Record<string, unknown> {
   const parsedIntent = parseChatGenerationIntent(task.prompt);
   const explicit = parsedIntent.kind === "ready" ? parsedIntent.intent : undefined;
+  const requestedViewport = requestedMobileViewport(task.prompt);
   const requestedTarget = explicit?.target ??
     (/\b(?:desktop|laptop|web)\b|دسکتاپ/iu.test(task.prompt)
       ? "desktop"
       : /\b(?:mobile|phone)\b|موبایل|گوشی/iu.test(task.prompt)
         ? "mobile"
-        : undefined);
+        : requestedViewport ? "mobile" : undefined);
   const isPersian = explicit?.locale === "fa-IR" || /[\u0600-\u06ff]/u.test(task.prompt);
   return {
     requestId: task.id,
     originalBrief: task.prompt,
     requestedScreenCount: explicit?.screenCount ?? null,
     requestedPlatform: requestedTarget ?? "model-selected-within-supported-presets",
+    requestedViewport: requestedTarget === "mobile" ? requestedViewport ?? null : null,
     requestedLocale: explicit?.locale ?? (isPersian ? "fa-IR" : "en-US"),
     requestedDirection: isPersian ? "rtl" : "ltr",
     supportedCapabilities: [
       "editable native Figma frames, text and vector shapes",
-      "mobile viewport 390×844 or desktop viewport 1440×900",
+      "mobile viewport 320–430×568–1,200 px (390×844 default) or desktop viewport 1440×900",
       "RTL or LTR layout; vertical scroll",
       "editable native text, frames and vector shapes; pinned Brand Kit images may be reused by asset ID",
       "clearly labeled native placeholders when no authorized local asset fits; no remote URLs or arbitrary code",
@@ -175,6 +178,7 @@ function planSummary(plan: ProjectPlanV1, screen: ProjectPlanV1["screens"][numbe
     domainTags: plan.domainTags,
     styleDirection: plan.styleDirection,
     visualLanguageV1: plan.visualLanguageV1,
+    visualLanguageSource: plan.visualLanguageSource ?? "validated-project-language",
     contentDensity: plan.contentDensity,
     contentSamplePolicy: plan.contentSamplePolicy,
     accessibilityMinimums: plan.accessibilityMinimums,
@@ -201,8 +205,22 @@ function taskBrandSummary(plan: ProjectPlanV1): unknown {
   return plan.pinnedBrandKit ?? null;
 }
 
+function requestedMobileViewport(prompt: string): { width: number; height: number } | undefined {
+  const mentionsMobile = /\b(?:mobile|phone)\b|(?:موبایل|گوشی)/iu.test(prompt);
+  const pair = prompt.match(/\b(\d{3,4})\s*(?:px)?\s*[x×]\s*(\d{3,4})\s*(?:px)?\b/iu);
+  if (pair && (mentionsMobile || Number(pair[1]) <= 430))
+    return { width: Number(pair[1]), height: Number(pair[2]) };
+  const widthAfterLabel = prompt.match(/(?:mobile|phone|viewport|screen\s+width|width)\D{0,16}(\d{3,4})\s*(?:px)?\b/iu);
+  if (widthAfterLabel && (mentionsMobile || Number(widthAfterLabel[1]) <= 430))
+    return { width: Number(widthAfterLabel[1]), height: 844 };
+  const widthBeforeLabel = prompt.match(/\b(\d{3,4})\s*px\b.{0,24}\b(?:mobile|phone|viewport)\b/iu);
+  return widthBeforeLabel ? { width: Number(widthBeforeLabel[1]), height: 844 } : undefined;
+}
+
 function pinBrandLanguage(language: ProjectVisualLanguageV1, task: ChatTask): ProjectVisualLanguageV1 {
   const kit = task.brandKit;
+  if (task.semanticCompilerMode === "semantic-v2")
+    return applyProfessionalVisualTokenPolicy(language, task.prompt, kit).language;
   if (!kit) return language;
   const prompt = task.prompt;
   const explicitColor = /#[0-9a-f]{6}/iu.test(prompt)
@@ -254,17 +272,21 @@ function finalizePlan(plan: ProjectPlanV1, task: ChatTask): { plan: ProjectPlanV
   return { plan: pinnedPlan, fingerprint: projectPlanFingerprint(pinnedPlan) };
 }
 
-function phaseContractFor(purpose: "plan" | "compose" | "repair", semantic = false) {
+function phaseContractFor(purpose: "plan" | "compose" | "repair", semanticMode: "v1" | "v2" | undefined = undefined) {
   return purpose === "plan" ? UNIVERSAL_PLAN_RESPONSE_CONTRACT
-    : semantic ? purpose === "compose" ? SEMANTIC_SCREEN_RESPONSE_CONTRACT : SEMANTIC_SCREEN_REPAIR_RESPONSE_CONTRACT
+    : semanticMode === "v2" ? purpose === "compose" ? PROFESSIONAL_VISUAL_SCREEN_RESPONSE_CONTRACT : PROFESSIONAL_VISUAL_SCREEN_REPAIR_RESPONSE_CONTRACT
+      : semanticMode === "v1" ? purpose === "compose" ? SEMANTIC_SCREEN_RESPONSE_CONTRACT : SEMANTIC_SCREEN_REPAIR_RESPONSE_CONTRACT
       : purpose === "compose" ? UNIVERSAL_COMPOSE_RESPONSE_CONTRACT : UNIVERSAL_REPAIR_RESPONSE_CONTRACT;
 }
 
 function requestInput(task: ChatTask, purpose: "plan" | "compose" | "repair", screen?: UniversalScreenCheckpoint, validationFeedback?: string, local?: ReturnType<typeof plannerDesignContext>): ChatInputItem[] {
-  const semanticMode = task.semanticCompilerMode === "semantic-v1" && purpose !== "plan";
-  const contextPrefix = semanticMode
-    ? purpose === "compose" ? UNIVERSAL_CONTEXT_PREFIX.semanticCompose : UNIVERSAL_CONTEXT_PREFIX.semanticRepair
-    : UNIVERSAL_CONTEXT_PREFIX[purpose];
+  const semanticMode = (task.semanticCompilerMode === "semantic-v1" || task.semanticCompilerMode === "semantic-v2") && purpose !== "plan";
+  const professionalVisualMode = task.semanticCompilerMode === "semantic-v2" && purpose !== "plan";
+  const contextPrefix = professionalVisualMode
+    ? purpose === "compose" ? UNIVERSAL_CONTEXT_PREFIX.professionalVisualCompose : UNIVERSAL_CONTEXT_PREFIX.professionalVisualRepair
+    : semanticMode
+      ? purpose === "compose" ? UNIVERSAL_CONTEXT_PREFIX.semanticCompose : UNIVERSAL_CONTEXT_PREFIX.semanticRepair
+      : UNIVERSAL_CONTEXT_PREFIX[purpose];
   const plan = task.projectPlan;
   const screenPlan = screen && plan?.screens.find(({ screenId }) => screenId === screen.screenId);
   if (purpose !== "plan" && (!plan || !screen || !screenPlan))
@@ -294,14 +316,14 @@ function requestInput(task: ChatTask, purpose: "plan" | "compose" | "repair", sc
     ? `${UNIVERSAL_PLAN_RESPONSE_CONTRACT} Respect the exact count/device/language constraints in this context. Choose useful distinct screens if the brief did not provide a count. Declare a screen dependency only when the saved content of that screen is required to author another; navigation alone is not a generation dependency. Do not guess private document data.`
     : semanticMode
       ? purpose === "compose"
-        ? `${SEMANTIC_SCREEN_RESPONSE_CONTRACT} Use the supplied ProjectPlanV1 and shared visual language. Create a realistic single-screen semantic specification with the exact requested screenId, purpose, title, locale/direction, target device, visual hierarchy, reading order and composable blocks. Include at least one semantic block for every planned region, in the screen plan's region order; the compiler groups those blocks into the matching editable region containers. The compiler owns native sizing, Auto Layout, typography mapping, colors, RTL reordering and text-wrap budgets. Do not emit renderer nodes or raw Figma properties.`
-        : `${SEMANTIC_SCREEN_REPAIR_RESPONSE_CONTRACT} Use the saved semantic specification and bounded controller findings in context. Correct semantic content or structure only; do not return renderer geometry or diagnostics.`
+        ? `${professionalVisualMode ? PROFESSIONAL_VISUAL_SCREEN_RESPONSE_CONTRACT : SEMANTIC_SCREEN_RESPONSE_CONTRACT} Use the supplied ProjectPlanV1 and shared visual language. Create a realistic single-screen semantic specification with the exact requested screenId, purpose, title, locale/direction, target device, visual hierarchy, reading order and composable blocks. Include at least one semantic block for every planned region, in the screen plan's region order; the compiler groups those blocks into matching editable region containers. ${professionalVisualMode ? "Add VisualDirectionV1 dimensions grounded in the saved domain, audience, journey, personality, density, hierarchy, composition and image treatment. Select exactly one compatible named variant for each high-value block. Existing Brand Kit tokens take precedence over prompt/model defaults and are applied locally." : "The compiler owns native sizing, Auto Layout, typography mapping, colors, RTL reordering and text-wrap budgets."} Do not emit renderer nodes, raw Figma properties, external URLs, or asset references.`
+        : `${professionalVisualMode ? PROFESSIONAL_VISUAL_SCREEN_REPAIR_RESPONSE_CONTRACT : SEMANTIC_SCREEN_REPAIR_RESPONSE_CONTRACT} Use the saved semantic specification and bounded controller findings in context. Correct semantic content or structure only; do not return renderer geometry or diagnostics.`
       : purpose === "compose"
       ? `${UNIVERSAL_COMPOSE_RESPONSE_CONTRACT} Reuse visualLanguageV1 and choose an archetype that makes the screen's main task and entry/exit states clear. Map each planned region to an editable container; use real domain labels, illustrative example values where allowed, and an identifiable primary control when the plan calls for action. Use the shared navigation language across screens and keep sparse states sparse. For RTL, group controls in reading order and write UI copy in the requested language. Use semantic textRole values for typography, the stable variation seed ${compositionVariationSeed(task.id, screen!.screenId)}, and only pinned Brand Kit assets. Prefer useful editable content to large decorative placeholders. Do not force card grids, pad the tree, or add other screens. Text sizing contract: every text node uses HUG height. Use HUG/HUG for content-sized, no-wrap labels; use FIXED/HUG for bounded wrapping copy; use FILL/HUG only under a bounded Auto Layout parent. Never give text FILL height or fixed height. Keep min/max inside parent bounds and preserve all text. For every FIXED parent axis, budget direct-child minima + (child count - 1) × gap + axis padding; include wrapped-row height. A vertical-scroll screen uses a clipped viewport around a content body that can grow.`
       : `${UNIVERSAL_REPAIR_RESPONSE_CONTRACT} Modify only the supplied invalid fields and preserve all other valid content.`;
   const payload = {
     contractVersion: UNIVERSAL_MODEL_CONTRACT_VERSION,
-    contract: purpose === "plan" ? "ProjectPlanDraftV1+ProjectVisualLanguageV1" : semanticMode ? "SemanticScreenSpecV1" : "UniversalSingleScreenDesignProgramV1",
+    contract: purpose === "plan" ? "ProjectPlanDraftV1+ProjectVisualLanguageV1" : professionalVisualMode ? "ProfessionalVisualScreenSpecV2" : semanticMode ? "SemanticScreenSpecV1" : "UniversalSingleScreenDesignProgramV1",
     requestId: task.id,
     context,
     pinned: pinnedContext(task),
@@ -420,6 +442,20 @@ function createJobManifest(task: ChatTask, plan: ProjectPlanV1, planFingerprint:
     layoutCapabilities: ["auto-layout", "fill-and-hug-sizing", "bounded-wrap", "vertical-scroll", "native-components", "editable-text"],
     ...(task.semanticCompilerMode === "semantic-v1" ? {
       semanticCompiler: { mode: "semantic-v1" as const, specVersion: 1 as const, compilerVersion: SEMANTIC_SCREEN_COMPILER_VERSION },
+    } : {}),
+    ...(task.semanticCompilerMode === "semantic-v2" ? {
+      semanticCompiler: {
+        mode: "semantic-v2" as const,
+        specVersion: PROFESSIONAL_VISUAL_SPEC_VERSION,
+        compilerVersion: PROFESSIONAL_VISUAL_COMPILER_VERSION,
+        visualPolicyVersion: PROFESSIONAL_VISUAL_POLICY_VERSION,
+        tokenPrecedenceVersion: PROFESSIONAL_VISUAL_TOKEN_PRECEDENCE_VERSION,
+        tokenSource: task.brandKit
+          ? "pinned-brand-kit" as const
+          : applyProfessionalVisualTokenPolicy(plan.visualLanguageV1, task.prompt).source === "explicit-prompt"
+            ? "explicit-prompt" as const
+            : plan.visualLanguageSource ?? (plan.visualLanguageV1 ? "validated-project-language" as const : "curated-default" as const),
+      },
     } : {}),
   };
   return UniversalJobManifestV1Schema.parse({ ...base, fingerprint: universalJobManifestFingerprint(base) });
@@ -969,7 +1005,8 @@ function buildVisualQaOutcome(input: {
 }
 
 export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesignDependencies): Promise<void> {
-  const semanticMode = task.semanticCompilerMode === "semantic-v1";
+  const semanticMode = task.semanticCompilerMode === "semantic-v1" || task.semanticCompilerMode === "semantic-v2";
+  const professionalVisualMode = task.semanticCompilerMode === "semantic-v2";
   const now = deps.now ?? Date.now;
   const monotonicNow = deps.monotonicNow ?? (() => performance.now());
   const runStartedAt = monotonicNow();
@@ -1354,10 +1391,14 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
     queueWaitMs: number,
   ): Promise<ChatFunctionCall> => {
     const lifecycle: ChatLifecycleState = semanticMode
-      ? purpose === "compose" ? "UNIVERSAL_SEMANTIC_COMPOSING" : "UNIVERSAL_SEMANTIC_REPAIR"
+      ? professionalVisualMode
+        ? purpose === "compose" ? "UNIVERSAL_SEMANTIC_V2_COMPOSING" : "UNIVERSAL_SEMANTIC_V2_REPAIR"
+        : purpose === "compose" ? "UNIVERSAL_SEMANTIC_COMPOSING" : "UNIVERSAL_SEMANTIC_REPAIR"
       : purpose === "compose" ? "UNIVERSAL_COMPOSING" : "UNIVERSAL_REPAIR";
     const expectedTool = semanticMode
-      ? purpose === "compose" ? "compose_semantic_screen_v1" : "repair_semantic_screen_v1"
+      ? professionalVisualMode
+        ? purpose === "compose" ? "compose_semantic_screen_v2" : "repair_semantic_screen_v2"
+        : purpose === "compose" ? "compose_semantic_screen_v1" : "repair_semantic_screen_v1"
       : purpose === "compose" ? "compose_design_program" : "repair_design_program";
     while (true) {
       check();
@@ -1494,9 +1535,11 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
           task.validationCorrections++;
           screen.schemaCorrections++;
           const responseShapeHint = purpose === "repair"
-            ? " Return exactly screenId and program; findings and diagnostics are controller-owned and must not be returned."
+            ? semanticMode
+              ? ` Return exactly screenId and a complete ${professionalVisualMode ? "ProfessionalVisualScreenSpecV2" : "SemanticScreenSpecV1"}; findings and diagnostics are controller-owned and must not be returned.`
+              : " Return exactly screenId and program; findings and diagnostics are controller-owned and must not be returned."
             : " Return only fields permitted by the active versioned tool schema.";
-        const feedback = `${phaseContractFor(purpose, semanticMode)} Boundary issue: ${fields || "arguments"}.${semanticMode ? " Keep the response to one matching SemanticScreenSpecV1 screen; do not emit native layout fields." : oneScreenCorrection + dimensionHint}${responseShapeHint}`.slice(0, 500);
+          const feedback = `${phaseContractFor(purpose, semanticMode ? professionalVisualMode ? "v2" : "v1" : undefined)} Boundary issue: ${fields || "arguments"}.${semanticMode ? ` Keep the response to one matching ${professionalVisualMode ? "ProfessionalVisualScreenSpecV2" : "SemanticScreenSpecV1"} screen; do not emit native layout fields.` : oneScreenCorrection + dimensionHint}${responseShapeHint}`.slice(0, 500);
           if (screen.schemaFeedback === feedback)
             fail("schema_correction_repeated", `The same ${expectedTool} contract failure repeated after one evidence-based correction; no further request was sent.`);
           screen.schemaFeedback = feedback;
@@ -1510,7 +1553,7 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
       if (validation) continue;
       const call = turn.kind === "tool_calls" && turn.calls.length === 1 ? turn.calls[0] : undefined;
       const action = call?.action;
-      const wrongScreen = action?.tool === "compose_design_program" && action.screenId !== screen.screenId;
+      const wrongScreen = Boolean(action && "screenId" in action && action.screenId !== screen.screenId);
       if (action?.tool !== expectedTool || wrongScreen) {
         const code = wrongScreen && purpose === "compose" ? "provider_screen_scope_mismatch" : "provider_tool_contract_invalid";
         await withTaskLock(async () => {
@@ -1540,16 +1583,18 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
     const parsedIntent = parseChatGenerationIntent(task.prompt);
     const intent = parsedIntent.kind === "ready" ? parsedIntent.intent : undefined;
     const isPersian = /[\u0600-\u06ff]/u.test(task.prompt);
+    const requestedViewport = requestedMobileViewport(task.prompt);
     const requestedTarget = intent?.target ??
       (/\b(?:desktop|laptop|web)\b|دسکتاپ/iu.test(task.prompt)
         ? "desktop"
         : /\b(?:mobile|phone)\b|موبایل|گوشی/iu.test(task.prompt)
           ? "mobile"
-          : undefined);
+          : requestedViewport ? "mobile" : undefined);
     const planResult = parseProjectPlanDraft(draft, {
       taskId: task.id,
       ...(intent ? { requestedScreenCount: intent.screenCount } : {}),
       ...(requestedTarget ? { requestedTarget } : {}),
+      ...(requestedTarget === "mobile" && requestedViewport ? { requestedViewport } : {}),
       requestedLocale: intent?.locale ?? (isPersian ? "fa-IR" : "en-US"),
       visualLanguageFallback: createDefaultVisualLanguage({ styleDirection: "Clear project hierarchy", density: "medium", locale: intent?.locale ?? (isPersian ? "fa-IR" : "en-US") }),
       ...(task.brandKit ? { brandKit: { id: task.brandKit.id, revision: task.brandKit.revision, tokenHash: task.brandKit.tokenHash, assetIds: task.brandKit.assets.map(({ assetId }) => assetId) } } : {}),
@@ -1572,6 +1617,7 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
         taskId: task.id,
         ...(intent ? { requestedScreenCount: intent.screenCount } : {}),
         ...(requestedTarget ? { requestedTarget } : {}),
+        ...(requestedTarget === "mobile" && requestedViewport ? { requestedViewport } : {}),
         requestedLocale: intent?.locale ?? (isPersian ? "fa-IR" : "en-US"),
         visualLanguageFallback: createDefaultVisualLanguage({ styleDirection: "Clear project hierarchy", density: "medium", locale: intent?.locale ?? (isPersian ? "fa-IR" : "en-US") }),
         ...(task.brandKit ? { brandKit: { id: task.brandKit.id, revision: task.brandKit.revision, tokenHash: task.brandKit.tokenHash, assetIds: task.brandKit.assets.map(({ assetId }) => assetId) } } : {}),
@@ -1744,8 +1790,8 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
   let phase5PendingReused = false;
   if (task.pending.length) {
     const savedAction = phase5PendingCall?.action;
-    const composeTool = semanticMode ? "compose_semantic_screen_v1" : "compose_design_program";
-    const repairTool = semanticMode ? "repair_semantic_screen_v1" : "repair_design_program";
+    const composeTool = professionalVisualMode ? "compose_semantic_screen_v2" : semanticMode ? "compose_semantic_screen_v1" : "compose_design_program";
+    const repairTool = professionalVisualMode ? "repair_semantic_screen_v2" : semanticMode ? "repair_semantic_screen_v1" : "repair_design_program";
     if (savedAction?.tool !== composeTool && savedAction?.tool !== repairTool)
       fail("pending_response_scope_conflict", "A saved provider response has no compatible universal screen checkpoint; existing evidence was retained.");
     phase5PendingScreenId = savedAction.screenId;
@@ -1774,7 +1820,9 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
 
   const getScreenCall = async (screen: UniversalScreenCheckpoint, purpose: "compose" | "repair", signal: AbortSignal, queueWaitMs: number) => {
     const expectedTool = semanticMode
-      ? purpose === "compose" ? "compose_semantic_screen_v1" : "repair_semantic_screen_v1"
+      ? professionalVisualMode
+        ? purpose === "compose" ? "compose_semantic_screen_v2" : "repair_semantic_screen_v2"
+        : purpose === "compose" ? "compose_semantic_screen_v1" : "repair_semantic_screen_v1"
       : purpose === "compose" ? "compose_design_program" : "repair_design_program";
     if (phase5PendingCall && !phase5PendingReused && phase5PendingCall.action.tool === expectedTool &&
       phase5PendingCall.action.screenId === screen.screenId) {
@@ -1810,9 +1858,12 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
       };
     });
 
-  const compileSemanticSpec = async (screen: UniversalScreenCheckpoint, spec: SemanticScreenSpecV1, screenPlan: ProjectPlanV1["screens"][number]) => {
+  const compileSemanticSpec = async (screen: UniversalScreenCheckpoint, spec: SemanticScreenSpecV1 | ProfessionalVisualScreenSpecV2, screenPlan: ProjectPlanV1["screens"][number]) => {
     const startedAt = monotonicNow();
-    const result = compileSemanticScreen(spec, { plan, screenPlan, visualLanguageV1: visualLanguageForPlan(plan) });
+    const compileContext = { plan, screenPlan, visualLanguageV1: visualLanguageForPlan(plan) };
+    const result = professionalVisualMode
+      ? compileProfessionalVisualScreen(spec, compileContext)
+      : compileSemanticScreen(spec, compileContext);
     const durationMs = Math.max(0, Math.round(monotonicNow() - startedAt));
     if (!result.success) {
       const findings = result.diagnostics.map(({ phase, code, path }) => ({
@@ -1826,6 +1877,7 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
         screen.semanticSpec = spec;
         screen.compilerVersion = result.compilerVersion;
         delete screen.compilerDigest;
+        delete screen.visualVariants;
         screen.semanticBlockCount = spec.blocks.length;
         screen.findings = findings;
         screen.status = "pending";
@@ -1847,8 +1899,8 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
     if (!screenPlan) fail("checkpoint_incomplete", `The saved plan has no ${screen.screenId} screen definition.`);
     screenRunStartedAt.set(screen.screenId, screenRunStartedAt.get(screen.screenId) ?? monotonicNow());
     if (!screen.program) {
-      deps.progress(`Universal design route v1 · ${semanticMode ? "composing meaning and compiling" : "generating"} screen ${screenIndex + 1}/${plan.screenCount}: ${screenPlan.name}…`);
-      let semanticSpec: SemanticScreenSpecV1 | undefined;
+      deps.progress(`Universal design route ${professionalVisualMode ? "v2 professional" : "v1"} · ${semanticMode ? "composing meaning and compiling" : "generating"} screen ${screenIndex + 1}/${plan.screenCount}: ${screenPlan.name}…`);
+      let semanticSpec: SemanticScreenSpecV1 | ProfessionalVisualScreenSpecV2 | undefined;
       let semanticCompile: Extract<SemanticCompileResult, { success: true }> | undefined;
       let programToPrepare: DesignProgramV1;
       if (semanticMode && screen.semanticSpec) {
@@ -1858,9 +1910,15 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
       } else {
         const call = await getScreenCall(screen, "compose", schedulerController.signal, queueWaitMs);
         if (semanticMode) {
-          if (call.action.tool !== "compose_semantic_screen_v1" || call.action.screenId !== screen.screenId)
-            fail("provider_tool_contract_invalid", `The provider returned an unexpected semantic action for ${screen.screenId}.`);
-          semanticSpec = call.action.spec;
+          if (professionalVisualMode) {
+            if (call.action.tool !== "compose_semantic_screen_v2" || call.action.screenId !== screen.screenId)
+              fail("provider_tool_contract_invalid", `The provider returned an unexpected professional visual action for ${screen.screenId}.`);
+            semanticSpec = call.action.spec;
+          } else {
+            if (call.action.tool !== "compose_semantic_screen_v1" || call.action.screenId !== screen.screenId)
+              fail("provider_tool_contract_invalid", `The provider returned an unexpected semantic action for ${screen.screenId}.`);
+            semanticSpec = call.action.spec;
+          }
           semanticCompile = await compileSemanticSpec(screen, semanticSpec, screenPlan);
           programToPrepare = semanticCompile.program;
         } else {
@@ -1883,6 +1941,8 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
           screen.compilerVersion = semanticCompile.compilerVersion;
           screen.compilerDigest = semanticCompile.deterministicDigest;
           screen.semanticBlockCount = semanticCompile.blockCount;
+          if (professionalVisualMode) screen.visualVariants = semanticCompile.variantSelections ?? [];
+          else delete screen.visualVariants;
         }
         screen.findings = findings.length ? findings : warnings;
         screen.status = findings.length ? "repair_pending" : "program_saved";
@@ -1892,17 +1952,19 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
         delete screen.schemaFeedback;
         clearConsumedPending();
         transition(semanticMode
-          ? findings.length ? "UNIVERSAL_SEMANTIC_REPAIR" : "UNIVERSAL_SEMANTIC_COMPOSING"
+          ? professionalVisualMode
+            ? findings.length ? "UNIVERSAL_SEMANTIC_V2_REPAIR" : "UNIVERSAL_SEMANTIC_V2_COMPOSING"
+            : findings.length ? "UNIVERSAL_SEMANTIC_REPAIR" : "UNIVERSAL_SEMANTIC_COMPOSING"
           : findings.length ? "UNIVERSAL_REPAIR" : "UNIVERSAL_COMPOSING");
         await save();
       });
-      deps.progress(`Universal design route v1 · ${semanticMode ? "compiled and saved" : "saved"} screen ${screenIndex + 1}/${plan.screenCount}: ${screenPlan.name}.`);
+      deps.progress(`Universal design route ${professionalVisualMode ? "v2 professional" : "v1"} · ${semanticMode ? "compiled and saved" : "saved"} screen ${screenIndex + 1}/${plan.screenCount}: ${screenPlan.name}.`);
     }
 
     if (screen.status === "repair_pending") {
       if (!screen.program || !screen.findings?.length)
         fail("repair_checkpoint_incomplete", `The saved ${screen.screenId} program has no bounded repair findings.`);
-      const repairTool = semanticMode ? "repair_semantic_screen_v1" : "repair_design_program";
+      const repairTool = professionalVisualMode ? "repair_semantic_screen_v2" : semanticMode ? "repair_semantic_screen_v1" : "repair_design_program";
       const savedRepair = phase5PendingScreenId === screen.screenId && phase5PendingCall?.action.tool === repairTool;
       if (!savedRepair && screen.findings.every(isContrastFinding)) failContrast(screen.screenId, screen.findings);
       if (screen.repairAttempts >= 1 || screen.repairDispatches >= 3) {
@@ -1911,13 +1973,19 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
       }
       deps.progress(`Universal design route v1 · repairing ${screen.findings.length} measured finding(s) on ${screenPlan.name}…`);
       const call = await getScreenCall(screen, "repair", schedulerController.signal, 0);
-      let repairedSemanticSpec: SemanticScreenSpecV1 | undefined;
+      let repairedSemanticSpec: SemanticScreenSpecV1 | ProfessionalVisualScreenSpecV2 | undefined;
       let repairProgram: DesignProgramV1;
       let repairedSemanticCompile: Extract<SemanticCompileResult, { success: true }> | undefined;
       if (semanticMode) {
-        if (call.action.tool !== "repair_semantic_screen_v1" || call.action.screenId !== screen.screenId || !screen.semanticSpec)
-          fail("repair_scope_mismatch", `The semantic repair response changed the stable screen scope for ${screen.screenId}.`);
-        repairedSemanticSpec = call.action.spec;
+        if (professionalVisualMode) {
+          if (call.action.tool !== "repair_semantic_screen_v2" || call.action.screenId !== screen.screenId || !screen.semanticSpec)
+            fail("repair_scope_mismatch", `The professional visual repair response changed the stable screen scope for ${screen.screenId}.`);
+          repairedSemanticSpec = call.action.spec;
+        } else {
+          if (call.action.tool !== "repair_semantic_screen_v1" || call.action.screenId !== screen.screenId || !screen.semanticSpec)
+            fail("repair_scope_mismatch", `The semantic repair response changed the stable screen scope for ${screen.screenId}.`);
+          repairedSemanticSpec = call.action.spec;
+        }
         repairedSemanticCompile = await compileSemanticSpec(screen, repairedSemanticSpec, screenPlan);
         if (repairedSemanticCompile.deterministicDigest === screen.compilerDigest)
           fail("semantic_repair_no_progress", `The semantic repair left ${screen.screenId} unchanged; further repair was stopped.`);
@@ -1953,6 +2021,8 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
           screen.compilerVersion = repairedSemanticCompile.compilerVersion;
           screen.compilerDigest = repairedSemanticCompile.deterministicDigest;
           screen.semanticBlockCount = repairedSemanticCompile.blockCount;
+          if (professionalVisualMode) screen.visualVariants = repairedSemanticCompile.variantSelections ?? [];
+          else delete screen.visualVariants;
         }
         screen.findings = findings.length ? findings : warnings;
         screen.status = findings.length ? "repair_pending" : "program_saved";
@@ -1962,7 +2032,9 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
         delete screen.schemaFeedback;
         clearConsumedPending();
         transition(semanticMode
-          ? findings.length ? "UNIVERSAL_SEMANTIC_REPAIR" : "UNIVERSAL_SEMANTIC_COMPOSING"
+          ? professionalVisualMode
+            ? findings.length ? "UNIVERSAL_SEMANTIC_V2_REPAIR" : "UNIVERSAL_SEMANTIC_V2_COMPOSING"
+            : findings.length ? "UNIVERSAL_SEMANTIC_REPAIR" : "UNIVERSAL_SEMANTIC_COMPOSING"
           : findings.length ? "UNIVERSAL_REPAIR" : "UNIVERSAL_COMPOSING");
         await save();
       });

@@ -476,7 +476,7 @@ export const ChatTaskSchema = z
     intent: z.enum(["create", "edit", "inspect", "explain", "continue"]).optional(),
     executionRoute: z.enum(["legacy", "universal-design-v1"]).optional(),
     // Pinned when a new Universal task starts. Missing/legacy values preserve old checkpoint behavior.
-    semanticCompilerMode: z.enum(["legacy-v1", "semantic-v1"]).optional(),
+    semanticCompilerMode: z.enum(["legacy-v1", "semantic-v1", "semantic-v2"]).optional(),
     pr1NativeSmoke: z.object({
       version: z.literal(PR1_NATIVE_SMOKE_VERSION),
       fixture: z.enum(["minimal", "persian-dashboard"]),

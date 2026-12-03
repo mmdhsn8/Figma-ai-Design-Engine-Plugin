@@ -15,6 +15,10 @@ import {
 
 export const SEMANTIC_SCREEN_SPEC_VERSION = 1 as const;
 export const SEMANTIC_SCREEN_COMPILER_VERSION = "semantic-screen-compiler/v1" as const;
+export const PROFESSIONAL_VISUAL_SPEC_VERSION = 2 as const;
+export const PROFESSIONAL_VISUAL_POLICY_VERSION = 1 as const;
+export const PROFESSIONAL_VISUAL_TOKEN_PRECEDENCE_VERSION = 1 as const;
+export const PROFESSIONAL_VISUAL_COMPILER_VERSION = "semantic-screen-compiler/v2-professional" as const;
 export const SEMANTIC_SCREEN_LIMITS = {
   blocks: 24,
   text: 500,
@@ -258,7 +262,33 @@ const SemanticBlockSchema = z.discriminatedUnion("type", [
 
 export type SemanticScreenBlockV1 = z.infer<typeof SemanticBlockSchema>;
 
-export const SemanticScreenSpecV1Schema = z
+const VisualBlockVariantSchema = z.discriminatedUnion("blockType", [
+  z.object({ blockId: key, blockType: z.literal("hero"), variant: z.enum(["editorial-text", "image-led-placeholder", "task-welcome", "compact-summary"]) }).strict(),
+  z.object({ blockId: key, blockType: z.literal("collection"), variant: z.enum(["featured-first", "balanced-grid", "compact-rows"]) }).strict(),
+  z.object({ blockId: key, blockType: z.literal("metrics"), variant: z.enum(["kpi-strip", "contextual-grid", "highlight-first"]) }).strict(),
+  z.object({ blockId: key, blockType: z.literal("navigation"), variant: z.enum(["bottom-tabs", "top-bar", "side-rail"]) }).strict(),
+  z.object({ blockId: key, blockType: z.literal("search"), variant: z.enum(["filter-first", "compact-search"]) }).strict(),
+  z.object({ blockId: key, blockType: z.literal("form"), variant: z.enum(["task-form", "settings-grid"]) }).strict(),
+  z.object({ blockId: key, blockType: z.literal("timeline"), variant: z.enum(["chronological", "progress-path"]) }).strict(),
+  z.object({ blockId: key, blockType: z.literal("list"), variant: z.enum(["compact-rows", "rich-results", "split-detail"]) }).strict(),
+  z.object({ blockId: key, blockType: z.literal("chart-summary"), variant: z.enum(["bar-chart", "comparison-list"]) }).strict(),
+]);
+
+export const VisualDirectionV1Schema = z.object({
+  version: z.literal(1),
+  domain: z.enum(["commerce", "residential", "healthcare", "saas", "education", "logistics", "events", "general"]),
+  audience: shortText(80),
+  journey: z.enum(["discover", "compare", "book", "request-service", "monitor", "learn", "manage", "configure", "communicate", "resolve", "complete", "general"]),
+  personality: z.enum(["restrained-editorial", "energetic", "premium", "approachable", "technical", "calm-trustworthy", "playful", "operational"]),
+  density: z.enum(["spacious", "balanced", "compact"]),
+  hierarchy: z.enum(["headline-first", "action-first", "data-first", "content-first", "status-first"]),
+  composition: z.enum(["editorial-hero", "split-content", "rail-content", "product-showcase", "data-overview", "task-focused", "long-form", "search-results"]),
+  imageTreatment: z.enum(["none", "labeled-native-placeholders"]),
+  componentVariants: z.array(VisualBlockVariantSchema).max(SEMANTIC_SCREEN_LIMITS.blocks),
+}).strict();
+export type VisualDirectionV1 = z.infer<typeof VisualDirectionV1Schema>;
+
+const SemanticScreenSpecBaseSchema = z
   .object({
     version: z.literal(SEMANTIC_SCREEN_SPEC_VERSION),
     screenId: z.string().regex(/^screen-(?:0[1-9]|10)$/u),
@@ -309,8 +339,12 @@ export const SemanticScreenSpecV1Schema = z
       .strict(),
     blocks: z.array(SemanticBlockSchema).min(1).max(SEMANTIC_SCREEN_LIMITS.blocks),
   })
-  .strict()
-  .superRefine((spec, context) => {
+  .strict();
+
+function validateSemanticScreenSpec(
+  spec: { blocks: SemanticScreenBlockV1[]; layout: { readingOrder: string[] }; language: "fa-IR" | "en"; direction: "rtl" | "ltr" },
+  context: z.RefinementCtx,
+) {
     const ids = spec.blocks.map(({ id }) => id);
     if (new Set(ids).size !== ids.length)
       context.addIssue({
@@ -334,8 +368,50 @@ export const SemanticScreenSpecV1Schema = z
         path: ["direction"],
         message: "Language and reading direction do not match.",
       });
-  });
+}
+
+export const SemanticScreenSpecV1Schema = SemanticScreenSpecBaseSchema.superRefine(validateSemanticScreenSpec);
 export type SemanticScreenSpecV1 = z.infer<typeof SemanticScreenSpecV1Schema>;
+
+export const ProfessionalVisualScreenSpecV2Schema = SemanticScreenSpecBaseSchema
+  .omit({ version: true })
+  .extend({ version: z.literal(PROFESSIONAL_VISUAL_SPEC_VERSION), visualDirectionV1: VisualDirectionV1Schema })
+  .strict()
+  .superRefine((spec, context) => {
+    validateSemanticScreenSpec(spec, context);
+    const blocksById = new Map(spec.blocks.map((block) => [block.id, block]));
+    const seen = new Set<string>();
+    for (const [index, choice] of spec.visualDirectionV1.componentVariants.entries()) {
+      const block = blocksById.get(choice.blockId);
+      if (!block || block.type !== choice.blockType)
+        context.addIssue({ code: "custom", path: ["visualDirectionV1", "componentVariants", index], message: "A component variant must reference a block with the matching semantic type." });
+      if (seen.has(choice.blockId))
+        context.addIssue({ code: "custom", path: ["visualDirectionV1", "componentVariants", index, "blockId"], message: "Each semantic block may have only one component variant." });
+      seen.add(choice.blockId);
+      if (choice.blockType === "collection" && block?.type === "collection" &&
+        choice.variant !== "compact-rows" && block.presentation !== "cards")
+        context.addIssue({ code: "custom", path: ["visualDirectionV1", "componentVariants", index], message: "Grid collection variants require a card collection block." });
+      if (((choice.blockType === "navigation" && choice.variant === "side-rail") ||
+        (choice.blockType === "form" && choice.variant === "settings-grid") ||
+        (choice.blockType === "timeline" && choice.variant === "progress-path") ||
+        (choice.blockType === "search" && choice.variant === "compact-search")) &&
+        spec.targetDevice !== "desktop")
+        context.addIssue({ code: "custom", path: ["visualDirectionV1", "componentVariants", index], message: "This composition variant is supported on desktop profiles only." });
+      if (choice.blockType === "hero" && choice.variant === "image-led-placeholder" && spec.visualDirectionV1.imageTreatment !== "labeled-native-placeholders")
+        context.addIssue({ code: "custom", path: ["visualDirectionV1", "imageTreatment"], message: "Image-led heroes require a clearly labeled editable placeholder." });
+    }
+    if (spec.visualDirectionV1.imageTreatment !== "labeled-native-placeholders" && spec.blocks.some((block) =>
+      block.type === "collection" && block.items.some((item) => item.imageSlotLabel),
+    ))
+      context.addIssue({ code: "custom", path: ["visualDirectionV1", "imageTreatment"], message: "Labeled collection image slots require labeled native placeholders." });
+    for (const block of spec.blocks) {
+      if (VisualBlockVariantSchema.options.some((option) => option.shape.blockType.value === block.type) && !seen.has(block.id))
+        context.addIssue({ code: "custom", path: ["visualDirectionV1", "componentVariants"], message: `Choose one bounded visual variant for ${block.type} block ${block.id}.` });
+    }
+  });
+export type ProfessionalVisualScreenSpecV2 = z.infer<typeof ProfessionalVisualScreenSpecV2Schema>;
+export type SemanticCompilerVersion = typeof SEMANTIC_SCREEN_COMPILER_VERSION | typeof PROFESSIONAL_VISUAL_COMPILER_VERSION;
+export type VisualVariantSelection = { blockId: string; variantId: string };
 
 export const SEMANTIC_LAYOUT_RULES = Object.freeze({
   version: SEMANTIC_SCREEN_COMPILER_VERSION,
@@ -368,14 +444,15 @@ export type SemanticCompileResult =
   | {
       success: true;
       program: DesignProgramV1;
-      compilerVersion: typeof SEMANTIC_SCREEN_COMPILER_VERSION;
+      compilerVersion: SemanticCompilerVersion;
       deterministicDigest: string;
       blockCount: number;
+      variantSelections?: VisualVariantSelection[];
     }
   | {
       success: false;
       diagnostics: SemanticCompilerDiagnostic[];
-      compilerVersion: typeof SEMANTIC_SCREEN_COMPILER_VERSION;
+      compilerVersion: SemanticCompilerVersion;
     };
 
 export type SemanticScreenCompilerContext = {
@@ -574,6 +651,48 @@ function actionControl(
   });
 }
 
+function nativeImagePlaceholder(
+  id: string,
+  width: number,
+  direction: "ltr" | "rtl",
+  language: ProjectVisualLanguageV1,
+  slotLabel?: string,
+) {
+  const disclosure = direction === "rtl"
+    ? `جای‌نگهدار تصویر${slotLabel ? ` · ${slotLabel}` : ""} · عکس واقعی نیست`
+    : `Illustrative image placeholder${slotLabel ? ` · ${slotLabel}` : ""} · not a real photo`;
+  const placeholderHeight = Math.max(88, Math.min(220, Math.round(width * 0.72)));
+  return container({
+    id,
+    role: "editable-image-placeholder",
+    width,
+    height: placeholderHeight,
+    gap: 8,
+    padding: 12,
+    background: "token:raised-surface",
+    children: [
+      {
+        type: "rectangle",
+        id: `${id}-artwork-block`,
+        name: "Editable placeholder artwork",
+        semanticRole: "illustration",
+        interaction: "none",
+        width: fixed(Math.max(28, Math.floor((width - 56) * 0.62))),
+        height: fixed(Math.round(placeholderHeight * 0.52)),
+        fill: "token:accent",
+        cornerRadius: 12,
+      },
+      label(`${id}-disclosure`, disclosure, { width: width - 48, direction, language }, "caption", "token:muted", 5),
+    ],
+  });
+}
+
+function legacyImagePlaceholder(id: string, width: number, labelText: string, direction: "ltr" | "rtl", language: ProjectVisualLanguageV1) {
+  return container({ id, role: "labeled-image-placeholder", width, height: 72, background: "token:raised-surface", padding: 8,
+    children: [textNode({ id: `${id}-label`, text: `Image slot · ${labelText}`, role: "caption",
+      fontSize: language.typography.captionSize, color: "token:muted", width: width - 16, direction })] });
+}
+
 function metricGrid(
   block: Extract<SemanticScreenBlockV1, { type: "metrics" }>,
   index: number,
@@ -584,11 +703,32 @@ function metricGrid(
     direction: "ltr" | "rtl";
     language: ProjectVisualLanguageV1;
   },
+  variant?: string,
 ) {
   const blockId = `block-${index + 1}-${safeNodeId(block.id, `metrics-${index + 1}`)}`;
   const gap = context.gap;
   const columns = Math.min(context.columns, block.items.length);
   const cellWidth = Math.floor((context.width - gap * (columns - 1)) / columns);
+  if (variant === "metrics.highlight-first") {
+    const first = block.items[0]!;
+    const highlighted = card(`${blockId}-highlight`, context.width, [
+      label(`metric-${index + 1}-highlight-value`, `${first.value}${first.unit ? ` ${first.unit}` : ""}`,
+        { width: context.width - 48, direction: context.direction, language: context.language }, "display", "token:primary", 1),
+      label(`metric-${index + 1}-highlight-label`, first.label,
+        { width: context.width - 48, direction: context.direction, language: context.language }, "body", "token:text", 3),
+      ...(first.trend ? [label(`metric-${index + 1}-highlight-trend`, first.trend,
+        { width: context.width - 48, direction: context.direction, language: context.language }, "caption", "token:muted", 4)] : []),
+    ], "token:raised-surface", "metric-highlight");
+    const remaining = block.items.slice(1).map((item, itemIndex) => card(`${blockId}-item-${itemIndex + 2}`, cellWidth, [
+      label(`metric-${index + 1}-${itemIndex + 2}-value`, `${item.value}${item.unit ? ` ${item.unit}` : ""}`,
+        { width: cellWidth - 24, direction: context.direction, language: context.language }, "title", "token:primary", 2),
+      label(`metric-${index + 1}-${itemIndex + 2}-label`, item.label,
+        { width: cellWidth - 24, direction: context.direction, language: context.language }, "caption", "token:muted", 4),
+    ]));
+    return container({ id: blockId, role: "semantic-metric-highlight", width: context.width, axis: "column", gap,
+      padding: 0, children: [highlighted, ...(remaining.length ? [container({ id: `${blockId}-supporting`, role: "metric-supporting-grid",
+        width: context.width, axis: "row", gap, padding: 0, wrap: true, children: remaining })] : [])] });
+  }
   const items = block.items.map((item, itemIndex) =>
     card(`${blockId}-item-${itemIndex + 1}`, cellWidth, [
       label(
@@ -623,13 +763,13 @@ function metricGrid(
   );
   return container({
     id: blockId,
-    role: "semantic-metric-grid",
+    role: variant === "metrics.kpi-strip" ? "semantic-metric-strip" : "semantic-metric-grid",
     width: context.width,
     axis: "row",
     height: "hug",
     gap,
     padding: 0,
-    wrap: true,
+    wrap: variant !== "metrics.kpi-strip" || block.items.length > context.columns,
     children: items,
   });
 }
@@ -644,9 +784,14 @@ function renderBlock(
     direction: "ltr" | "rtl";
     language: ProjectVisualLanguageV1;
     family: SemanticScreenSpecV1["visualIntent"]["layoutFamily"];
+    targetDevice: "mobile" | "desktop";
+    variants?: ReadonlyMap<string, string>;
+    professional?: boolean;
+    imageTreatment?: VisualDirectionV1["imageTreatment"];
   },
 ): ContainerNode {
   const blockId = `block-${index + 1}-${safeNodeId(block.id, `section-${index + 1}`)}`;
+  const variant = context.variants?.get(block.id);
   const titleText = "title" in block ? block.title : undefined;
   const bodyWidth = context.width - 24;
   const kids: DesignProgramNode[] = [];
@@ -682,6 +827,8 @@ function renderBlock(
   const accent = context.family === "editorial" || context.family === "content-first";
 
   if (block.type === "hero") {
+    if (variant === "hero.image-led-placeholder")
+      kids.push(nativeImagePlaceholder(`${blockId}-image`, context.width - 32, context.direction, context.language));
     kids.push(
       label(
         `${blockId}-title`,
@@ -694,11 +841,13 @@ function renderBlock(
     );
     addBody(`${blockId}-summary`, block.summary ?? "", "body");
     if (!block.summary) kids.pop();
-    if (block.action)
+    if (block.action && variant === "hero.task-welcome")
+      kids.push(actionControl(`${blockId}-action`, block.action.label, bodyWidth, context.direction, true));
+    if (block.action && variant !== "hero.task-welcome")
       kids.push(
         actionControl(`${blockId}-action`, block.action.label, bodyWidth, context.direction, true),
       );
-    if (accent)
+    if (accent && variant !== "hero.compact-summary")
       kids.push({
         type: "rectangle",
         id: `${blockId}-accent`,
@@ -712,19 +861,43 @@ function renderBlock(
       });
     return container({
       id: blockId,
-      role: "semantic-hero",
+      role: variant === "hero.task-welcome" ? "semantic-task-welcome" : "semantic-hero",
       width: context.width,
       gap: context.gap,
-      padding: context.family === "editorial" ? 20 : 16,
-      background: context.family === "commerce" ? "token:raised-surface" : undefined,
+      padding: variant === "hero.editorial-text" || context.family === "editorial" ? 20 : 16,
+      background: context.family === "commerce" || variant === "hero.task-welcome" ? "token:raised-surface" : undefined,
       children: kids,
     });
   }
-  if (block.type === "metrics") return metricGrid(block, index, context);
+  if (block.type === "metrics") return metricGrid(block, index, context, variant);
+  if (block.type === "list" && (variant === "list.rich-results" || variant === "list.split-detail")) {
+    addTitle(block.title);
+    const listWidth = context.width - 24;
+    const detailWidth = Math.floor(listWidth * (variant === "list.split-detail" ? 0.44 : 0.62));
+    const rows = block.items.map((item, itemIndex) => container({
+      id: `${blockId}-entry-${itemIndex + 1}`,
+      role: variant === "list.split-detail" ? "split-detail-row" : "rich-result-row",
+      width: listWidth,
+      axis: "row",
+      gap: 12,
+      padding: 12,
+      background: itemIndex % 2 === 0 ? "token:surface" : "token:raised-surface",
+      children: [
+        label(`${blockId}-item-title-${itemIndex + 1}`, item.title,
+          { width: detailWidth, direction: context.direction, language: context.language }, "label", "token:text", 3),
+        ...(item.detail ? [label(`${blockId}-item-detail-${itemIndex + 1}`, item.detail,
+          { width: detailWidth, direction: context.direction, language: context.language }, "body", "token:muted", 4)] : []),
+        ...(item.trailing ? [label(`${blockId}-item-trailing-${itemIndex + 1}`, item.trailing,
+          { width: listWidth - detailWidth - 36, direction: context.direction, language: context.language }, "caption", "token:primary", 4)] : []),
+      ],
+    }));
+    return container({ id: blockId, role: "semantic-rich-list", width: context.width, gap: context.gap, padding: 12,
+      children: [...kids, container({ id: `${blockId}-items`, role: "rich-result-list", width: listWidth, gap: 4, padding: 0, children: rows })] });
+  }
   if (block.type === "collection" || block.type === "list" || block.type === "messages") {
     addTitle(titleText);
-    const useGrid =
-      block.type === "collection" && block.presentation === "cards" && context.columns > 1;
+    const compactRows = variant === "collection.compact-rows" || variant === "list.compact-rows";
+    const useGrid = block.type === "collection" && !compactRows && block.presentation === "cards" && context.columns > 1;
     const columns = useGrid ? context.columns : 1;
     const collectionWidth = context.width - 24;
     const cellWidth = Math.floor((collectionWidth - context.gap * (columns - 1)) / columns);
@@ -733,7 +906,10 @@ function renderBlock(
       children: DesignProgramNode[],
       raised = false,
       role = "semantic-list-entry",
-    ) => card(id, cellWidth, children, raised ? "token:raised-surface" : "token:surface", role);
+      width = cellWidth,
+    ) => compactRows
+      ? container({ id, role, width, gap: 6, padding: 8, children })
+      : card(id, width, children, raised ? "token:raised-surface" : "token:surface", role);
     const rows: ContainerNode[] =
       block.type === "messages"
         ? block.items.map((item, itemIndex) =>
@@ -783,12 +959,14 @@ function renderBlock(
           )
         : block.type === "collection"
           ? block.items.map((item, itemIndex) => {
+              const itemWidth = variant === "collection.featured-first" && itemIndex === 0 ? collectionWidth : cellWidth;
+              const itemInnerWidth = itemWidth - 24;
               const itemChildren: DesignProgramNode[] = [
                 label(
                   `${blockId}-item-title-${itemIndex + 1}`,
                   item.title,
                   {
-                    width: cellWidth - 24,
+                    width: itemInnerWidth,
                     direction: context.direction,
                     language: context.language,
                   },
@@ -803,7 +981,7 @@ function renderBlock(
                     `${blockId}-item-detail-${itemIndex + 1}`,
                     item.detail,
                     {
-                      width: cellWidth - 24,
+                      width: itemInnerWidth,
                       direction: context.direction,
                       language: context.language,
                     },
@@ -818,7 +996,7 @@ function renderBlock(
                     `${blockId}-item-value-${itemIndex + 1}`,
                     item.value,
                     {
-                      width: cellWidth - 24,
+                      width: itemInnerWidth,
                       direction: context.direction,
                       language: context.language,
                     },
@@ -833,7 +1011,7 @@ function renderBlock(
                     `${blockId}-item-tag-${itemIndex + 1}`,
                     item.tag,
                     {
-                      width: cellWidth - 24,
+                      width: itemInnerWidth,
                       direction: context.direction,
                       language: context.language,
                     },
@@ -844,27 +1022,12 @@ function renderBlock(
                 );
               if (item.imageSlotLabel)
                 itemChildren.push(
-                  container({
-                    id: `${blockId}-media-${itemIndex + 1}`,
-                    role: "labeled-image-placeholder",
-                    width: cellWidth - 24,
-                    height: 72,
-                    background: "token:raised-surface",
-                    padding: 8,
-                    children: [
-                      textNode({
-                        id: `${blockId}-media-label-${itemIndex + 1}`,
-                        text: `Image slot · ${item.imageSlotLabel}`,
-                        role: "caption",
-                        fontSize: context.language.typography.captionSize,
-                        color: "token:muted",
-                        width: cellWidth - 40,
-                        direction: context.direction,
-                      }),
-                    ],
-                  }),
+                  context.professional && context.imageTreatment === "labeled-native-placeholders"
+                    ? nativeImagePlaceholder(`${blockId}-media-${itemIndex + 1}`, itemInnerWidth, context.direction, context.language, item.imageSlotLabel)
+                    : legacyImagePlaceholder(`${blockId}-media-${itemIndex + 1}`, cellWidth - 24, item.imageSlotLabel, context.direction, context.language),
                 );
-              return entryCard(`${blockId}-entry-${itemIndex + 1}`, itemChildren);
+              return entryCard(`${blockId}-entry-${itemIndex + 1}`, itemChildren,
+                variant === "collection.featured-first" && itemIndex === 0, "collection-entry", itemWidth);
             })
           : block.items.map((item, itemIndex) => {
               const itemChildren: DesignProgramNode[] = [
@@ -940,6 +1103,10 @@ function renderBlock(
   }
   if (block.type === "timeline") {
     addTitle(block.title);
+    const progressPath = variant === "timeline.progress-path" && context.targetDevice === "desktop";
+    const eventWidth = progressPath
+      ? Math.floor((context.width - 24 - context.gap * (block.events.length - 1)) / block.events.length)
+      : context.width - 24;
     for (const [itemIndex, event] of block.events.entries()) {
       const eventChildren: DesignProgramNode[] = [
         label(
@@ -970,11 +1137,23 @@ function renderBlock(
             4,
           ),
         );
+      if (progressPath)
+        eventChildren.unshift({
+          type: "rectangle",
+          id: `${blockId}-step-${itemIndex + 1}`,
+          name: "Editable timeline step marker",
+          semanticRole: `timeline-marker-${event.state}`,
+          interaction: "none",
+          width: fixed(12),
+          height: fixed(12),
+          fill: event.state === "current" ? "token:accent" : "token:primary",
+          cornerRadius: 6,
+        });
       kids.push(
         container({
           id: `${blockId}-event-${itemIndex + 1}`,
           role: `timeline-${event.state}`,
-          width: context.width - 24,
+          width: eventWidth,
           gap: 4,
           padding: 10,
           background: event.state === "current" ? "token:raised-surface" : undefined,
@@ -984,46 +1163,58 @@ function renderBlock(
     }
     return container({
       id: blockId,
-      role: "semantic-timeline",
+      role: progressPath ? "semantic-progress-path" : "semantic-timeline",
       width: context.width,
+      axis: progressPath ? "row" : "column",
       gap: context.gap,
+      wrap: progressPath,
+      padding: 0,
       background: context.family === "content-first" ? "token:surface" : undefined,
       children: kids,
     });
   }
   if (block.type === "search") {
-    kids.push(
-      label(
-        `${blockId}-label`,
-        block.label,
-        { width: bodyWidth, direction: context.direction, language: context.language },
-        "label",
-        "token:text",
-        3,
-      ),
+    const compactSearch = variant === "search.compact-search" && context.targetDevice === "desktop";
+    const searchLabel = label(
+      `${blockId}-label`,
+      block.label,
+      { width: compactSearch ? 240 : bodyWidth, direction: context.direction, language: context.language },
+      compactSearch ? "caption" : "label",
+      "token:text",
+      3,
     );
-    kids.push(
-      container({
-        id: `${blockId}-input`,
-        role: "search-input",
+    const inputWidth = compactSearch ? context.width - 24 - 240 - context.gap : context.width - 24;
+    const searchInput = container({
+      id: `${blockId}-input`,
+      role: "search-input",
+      width: inputWidth,
+      height: SEMANTIC_LAYOUT_RULES.controlSizing.preferredExtent,
+      padding: 10,
+      background: "token:surface",
+      interaction: "input",
+      children: [
+        textNode({
+          id: `${blockId}-placeholder`,
+          text: block.placeholder,
+          role: "body",
+          fontSize: context.language.typography.bodySize,
+          color: "token:muted",
+          width: inputWidth - 20,
+          direction: context.direction,
+        }),
+      ],
+    });
+    if (compactSearch)
+      kids.push(container({
+        id: `${blockId}-query-row`,
+        role: "compact-search-query",
         width: context.width - 24,
-        height: SEMANTIC_LAYOUT_RULES.controlSizing.preferredExtent,
-        padding: 10,
-        background: "token:surface",
-        interaction: "input",
-        children: [
-          textNode({
-            id: `${blockId}-placeholder`,
-            text: block.placeholder,
-            role: "body",
-            fontSize: context.language.typography.bodySize,
-            color: "token:muted",
-            width: bodyWidth - 20,
-            direction: context.direction,
-          }),
-        ],
-      }),
-    );
+        axis: "row",
+        gap: context.gap,
+        padding: 0,
+        children: [searchLabel, searchInput],
+      }));
+    else kids.push(searchLabel, searchInput);
     if (block.filters.length) {
       const filterNodes = block.filters.map((filter, filterIndex) =>
         container({
@@ -1053,16 +1244,22 @@ function renderBlock(
           role: "filter-group",
           width: context.width - 24,
           axis: "row",
-          gap: 8,
+          gap: compactSearch ? 4 : 8,
           padding: 0,
           wrap: true,
           children: filterNodes,
         }),
       );
     }
+    if (variant === "search.filter-first") {
+      const inputIndex = kids.findIndex((node) => node.id === `${blockId}-input`);
+      const filtersIndex = kids.findIndex((node) => node.id === `${blockId}-filters`);
+      if (inputIndex >= 0 && filtersIndex >= 0 && filtersIndex > inputIndex)
+        [kids[inputIndex], kids[filtersIndex]] = [kids[filtersIndex]!, kids[inputIndex]!];
+    }
     return container({
       id: blockId,
-      role: "semantic-search",
+      role: compactSearch ? "semantic-compact-search" : "semantic-search",
       width: context.width,
       gap: context.gap,
       background: "token:raised-surface",
@@ -1072,12 +1269,15 @@ function renderBlock(
   if (block.type === "form") {
     const formPadding = context.family === "focused-form" ? 20 : 12;
     const formContentWidth = context.width - formPadding * 2;
+    const settingsGrid = variant === "form.settings-grid" && context.targetDevice === "desktop";
+    const fieldWidth = settingsGrid ? Math.floor((formContentWidth - context.gap) / 2) : formContentWidth;
+    const fieldNodes: DesignProgramNode[] = [];
     addTitle(block.title);
     for (const [fieldIndex, field] of block.fields.entries()) {
-      const fieldLabel = label(
+    const fieldLabel = label(
         `${blockId}-field-label-${fieldIndex + 1}`,
         field.label,
-        { width: bodyWidth, direction: context.direction, language: context.language },
+        { width: context.professional ? fieldWidth - 8 : bodyWidth, direction: context.direction, language: context.language },
         "label",
         "token:text",
         4,
@@ -1087,7 +1287,7 @@ function renderBlock(
             label(
               `${blockId}-field-placeholder-${fieldIndex + 1}`,
               field.placeholder,
-              { width: bodyWidth - 20, direction: context.direction, language: context.language },
+              { width: context.professional ? fieldWidth - 28 : bodyWidth - 20, direction: context.direction, language: context.language },
               "body",
               "token:muted",
               5,
@@ -1099,7 +1299,7 @@ function renderBlock(
         container({
           id: `${blockId}-control-${fieldIndex + 1}`,
           role: `form-${field.kind}-control`,
-          width: formContentWidth,
+          width: settingsGrid ? fieldWidth : formContentWidth,
           height:
             field.kind === "multiline" ? 96 : SEMANTIC_LAYOUT_RULES.controlSizing.preferredExtent,
           padding: 10,
@@ -1113,23 +1313,27 @@ function renderBlock(
           label(
             `${blockId}-field-hint-${fieldIndex + 1}`,
             field.hint,
-            { width: bodyWidth, direction: context.direction, language: context.language },
+            { width: context.professional ? fieldWidth - 8 : bodyWidth, direction: context.direction, language: context.language },
             "caption",
             "token:muted",
             5,
           ),
         );
-      kids.push(
+      fieldNodes.push(
         container({
           id: `${blockId}-field-${fieldIndex + 1}`,
           role: `form-field${field.required ? "-required" : ""}`,
-          width: formContentWidth,
+          width: settingsGrid ? fieldWidth : formContentWidth,
           gap: 6,
           padding: 0,
           children: fieldChildren,
         }),
       );
     }
+    if (settingsGrid)
+      kids.push(container({ id: `${blockId}-field-grid`, role: "settings-field-grid", width: formContentWidth,
+        axis: "row", gap: context.gap, padding: 0, wrap: true, children: fieldNodes }));
+    else kids.push(...fieldNodes);
     kids.push(
       actionControl(
         `${blockId}-submit`,
@@ -1141,7 +1345,7 @@ function renderBlock(
     );
     return container({
       id: blockId,
-      role: "semantic-form",
+      role: settingsGrid ? "semantic-settings-grid" : "semantic-form",
       width: context.width,
       gap: 12,
       padding: formPadding,
@@ -1150,6 +1354,8 @@ function renderBlock(
     });
   }
   if (block.type === "navigation") {
+    const sideRail = variant === "navigation.side-rail" && context.targetDevice === "desktop";
+    const navWidth = sideRail ? Math.min(220, context.width) : context.width;
     const controls = block.items.map((item, itemIndex) =>
       container({
         id: `${blockId}-item-${itemIndex + 1}`,
@@ -1176,12 +1382,12 @@ function renderBlock(
     );
     return container({
       id: blockId,
-      role: "semantic-navigation",
-      width: context.width,
-      height: 56,
-      axis: "row",
-      gap: 4,
-      padding: 4,
+      role: sideRail ? "semantic-side-rail" : variant === "navigation.top-bar" ? "semantic-top-navigation" : "semantic-navigation",
+      width: navWidth,
+      ...(sideRail ? { height: "hug" as const } : { height: 56 }),
+      axis: sideRail ? "column" : "row",
+      gap: sideRail ? 8 : 4,
+      padding: sideRail ? 12 : 4,
       background: "token:surface",
       children: controls,
     });
@@ -1230,9 +1436,23 @@ function renderBlock(
     const chartContentWidth = context.width - 32;
     const columns = Math.min(context.columns, block.points.length);
     const cellWidth = Math.floor((chartContentWidth - context.gap * (columns - 1)) / columns);
+    const comparisonList = variant === "chart-summary.comparison-list";
     const bars = block.points.map((point, pointIndex) => {
       const ratio = point.value / max;
       const barHeight = Math.max(8, Math.round(64 * ratio));
+      if (comparisonList) {
+        const labelWidth = Math.floor(chartContentWidth * 0.42);
+        const barWidth = Math.max(16, Math.round((chartContentWidth - labelWidth - 24) * ratio));
+        return container({ id: `${blockId}-point-${pointIndex + 1}`, role: "chart-comparison-row", width: chartContentWidth,
+          axis: "row", gap: 8, padding: 6, children: [
+            label(`${blockId}-point-label-${pointIndex + 1}`, point.label,
+              { width: labelWidth, direction: context.direction, language: context.language }, "caption", "token:text", 4),
+            { type: "rectangle", id: `${blockId}-bar-${pointIndex + 1}`, name: "Editable comparison bar", semanticRole: "chart-bar",
+              interaction: "none", width: fixed(barWidth), height: fixed(12), fill: pointIndex === block.points.length - 1 ? "token:accent" : "token:primary", cornerRadius: 6 },
+            label(`${blockId}-point-value-${pointIndex + 1}`, String(point.value),
+              { width: 48, direction: context.direction, language: context.language }, "label", "token:text", 3),
+          ] });
+      }
       return container({
         id: `${blockId}-point-${pointIndex + 1}`,
         role: "chart-series-point",
@@ -1265,12 +1485,12 @@ function renderBlock(
     kids.push(
       container({
         id: `${blockId}-chart`,
-        role: "semantic-chart",
+        role: comparisonList ? "semantic-comparison-list" : "semantic-chart",
         width: chartContentWidth,
-        axis: "row",
+        axis: comparisonList ? "column" : "row",
         gap: context.gap,
         padding: 0,
-        wrap: bars.length > columns,
+        wrap: !comparisonList && bars.length > columns,
         children: bars,
       }),
     );
@@ -1427,7 +1647,7 @@ function renderBlock(
   });
 }
 
-function stableDigest(source: string): string {
+function stableDigest(source: string, prefix: "semc1" | "semc2" = "semc1"): string {
   let high = 0xcbf29ce4;
   let low = 0x84222325;
   for (let index = 0; index < source.length; index++) {
@@ -1439,7 +1659,7 @@ function stableDigest(source: string): string {
       0;
     low = product >>> 0;
   }
-  return `semc1-${high.toString(16).padStart(8, "0")}${low.toString(16).padStart(8, "0")}`;
+  return `${prefix}-${high.toString(16).padStart(8, "0")}${low.toString(16).padStart(8, "0")}`;
 }
 
 function canonical(value: unknown): unknown {
@@ -1465,15 +1685,19 @@ function diagnostic(
   };
 }
 
-export function compileSemanticScreen(
+function compileScreen(
   value: unknown,
   context: SemanticScreenCompilerContext,
+  professional: boolean,
 ): SemanticCompileResult {
-  const parsed = SemanticScreenSpecV1Schema.safeParse(value);
+  const compilerVersion = professional ? PROFESSIONAL_VISUAL_COMPILER_VERSION : SEMANTIC_SCREEN_COMPILER_VERSION;
+  const parsed = professional
+    ? ProfessionalVisualScreenSpecV2Schema.safeParse(value)
+    : SemanticScreenSpecV1Schema.safeParse(value);
   if (!parsed.success)
     return {
       success: false,
-      compilerVersion: SEMANTIC_SCREEN_COMPILER_VERSION,
+      compilerVersion,
       diagnostics: parsed.error.issues
         .slice(0, 12)
         .map((issue) =>
@@ -1485,6 +1709,9 @@ export function compileSemanticScreen(
         ),
     };
   const spec = parsed.data;
+  const visualDirection = professional && "visualDirectionV1" in spec ? spec.visualDirectionV1 : undefined;
+  const variantByBlockId = new Map(visualDirection?.componentVariants.map(({ blockId, blockType, variant }) => [blockId, `${blockType}.${variant}`]));
+  const variantSelections: VisualVariantSelection[] = visualDirection?.componentVariants.map(({ blockId, blockType, variant }) => ({ blockId, variantId: `${blockType}.${variant}` })) ?? [];
   const profileMismatch =
     spec.screenId !== context.screenPlan.screenId ||
     spec.targetDevice !== context.screenPlan.viewport.preset ||
@@ -1494,7 +1721,7 @@ export function compileSemanticScreen(
   if (profileMismatch)
     return {
       success: false,
-      compilerVersion: SEMANTIC_SCREEN_COMPILER_VERSION,
+      compilerVersion,
       diagnostics: [
         diagnostic(
           "SEMANTIC_INVALID",
@@ -1506,7 +1733,7 @@ export function compileSemanticScreen(
   if (JSON.stringify(spec).length > SEMANTIC_SCREEN_LIMITS.totalSerializedChars)
     return {
       success: false,
-      compilerVersion: SEMANTIC_SCREEN_COMPILER_VERSION,
+      compilerVersion,
       diagnostics: [diagnostic("SEMANTIC_INVALID", "response_size_limit", "spec")],
     };
 
@@ -1515,8 +1742,11 @@ export function compileSemanticScreen(
   const language = context.visualLanguageV1;
   const width = viewport.width - SEMANTIC_LAYOUT_RULES[spec.targetDevice].contentInset * 2;
   const scale = language.spacingScale;
-  const gap =
-    spec.visualIntent.density === "high"
+  const gap = visualDirection
+    ? visualDirection.density === "compact" ? SEMANTIC_LAYOUT_RULES.spacing.compact
+      : visualDirection.density === "spacious" ? SEMANTIC_LAYOUT_RULES.spacing.spacious
+        : SEMANTIC_LAYOUT_RULES.spacing.comfortable
+    : spec.visualIntent.density === "high"
       ? SEMANTIC_LAYOUT_RULES.spacing.compact
       : spec.visualIntent.density === "low"
         ? SEMANTIC_LAYOUT_RULES.spacing.spacious
@@ -1543,12 +1773,14 @@ export function compileSemanticScreen(
     direction,
     language,
     family: spec.visualIntent.layoutFamily,
+    targetDevice: spec.targetDevice,
+    ...(professional ? { variants: variantByBlockId, professional: true, imageTreatment: visualDirection?.imageTreatment } : {}),
   };
   const plannedRegions = context.screenPlan.regions;
   if (ordered.length < plannedRegions.length)
     return {
       success: false,
-      compilerVersion: SEMANTIC_SCREEN_COMPILER_VERSION,
+      compilerVersion,
       diagnostics: [diagnostic("SEMANTIC_INVALID", "planned_region_coverage", "blocks")],
     };
   const regionBlocks = plannedRegions.map(
@@ -1561,22 +1793,38 @@ export function compileSemanticScreen(
     );
     regionBlocks[regionIndex]!.push({ block, index });
   });
+  const sideRailChoice = visualDirection?.componentVariants.find(({ blockType, variant }) => blockType === "navigation" && variant === "side-rail");
+  const sideRailRegionIndex = sideRailChoice
+    ? regionBlocks.findIndex((entries) => entries.some(({ block }) => block.id === sideRailChoice.blockId))
+    : -1;
+  if (sideRailChoice && (sideRailRegionIndex < 0 || regionBlocks[sideRailRegionIndex]!.length !== 1))
+    return {
+      success: false,
+      compilerVersion,
+      diagnostics: [diagnostic("SEMANTIC_INVALID", "side_rail_requires_dedicated_region", "visualDirectionV1.componentVariants")],
+    };
+  const sideRailWidth = sideRailChoice ? Math.min(232, Math.max(184, Math.round(width * 0.18))) : 0;
+  const sideRailGap = SEMANTIC_LAYOUT_RULES.spacing.section;
+  const contentWidth = sideRailChoice ? width - sideRailWidth - sideRailGap : width;
   const rootChildren: ContainerNode[] = plannedRegions.map((region, regionIndex) => {
     const entries = regionBlocks[regionIndex]!;
+    const railRegion = sideRailChoice && regionIndex === sideRailRegionIndex;
+    const regionWidth = railRegion ? sideRailWidth : sideRailChoice ? contentWidth : width;
+    const regionContext = { ...renderContext, width: regionWidth, columns: railRegion ? 1 : columns };
     const children: DesignProgramNode[] = [];
     if (regionIndex === 0 && !ordered.some((block) => block.type === "hero")) {
       children.push(
         container({
           id: "semantic-screen-title",
           role: "semantic-screen-heading",
-          width,
+          width: regionWidth,
           gap: 8,
           padding: 8,
           children: [
             label(
               "semantic-screen-title-text",
               spec.title,
-              { width: width - 16, direction, language },
+              { width: regionWidth - 16, direction, language },
               "title",
               "token:text",
               2,
@@ -1589,6 +1837,7 @@ export function compileSemanticScreen(
       const entry = entries[entryIndex]!;
       const next = entries[entryIndex + 1];
       if (
+        !railRegion &&
         spec.targetDevice === "desktop" &&
         spec.layout.intent === "split" &&
         next &&
@@ -1598,14 +1847,14 @@ export function compileSemanticScreen(
         next.block.type !== "actions" &&
         next.block.type !== "hero"
       ) {
-        const pairWidth = Math.floor((width - gap) / 2);
+        const pairWidth = Math.floor((regionWidth - gap) / 2);
         const first = renderBlock(entry.block, entry.index, {
-          ...renderContext,
+          ...regionContext,
           width: pairWidth,
           columns: 1,
         });
         const second = renderBlock(next.block, next.index, {
-          ...renderContext,
+          ...regionContext,
           width: pairWidth,
           columns: 1,
         });
@@ -1613,7 +1862,7 @@ export function compileSemanticScreen(
           container({
             id: `semantic-split-${entry.index + 1}`,
             role: "semantic-split-layout",
-            width,
+            width: regionWidth,
             axis: "row",
             height: "hug",
             gap,
@@ -1624,13 +1873,13 @@ export function compileSemanticScreen(
         entryIndex += 2;
         continue;
       }
-      children.push(renderBlock(entry.block, entry.index, renderContext));
+      children.push(renderBlock(entry.block, entry.index, regionContext));
       entryIndex++;
     }
     return container({
       id: `planned-region-${regionIndex + 1}`,
       role: region.semanticRole,
-      width,
+      width: regionWidth,
       gap: SEMANTIC_LAYOUT_RULES.spacing.section,
       padding: 0,
       children,
@@ -1662,6 +1911,19 @@ export function compileSemanticScreen(
   const regionNodes = rootChildren
     .filter((node): node is ContainerNode => node.type === "container")
     .slice(0, 6);
+  const screenRootChildren = sideRailChoice
+    ? [
+        rootChildren[sideRailRegionIndex]!,
+        container({
+          id: "semantic-side-rail-main",
+          role: "side-rail-main-content",
+          width: contentWidth,
+          gap,
+          padding: 0,
+          children: rootChildren.filter((_, index) => index !== sideRailRegionIndex),
+        }),
+      ]
+    : rootChildren;
   const program = {
     programVersion: 1 as const,
     id: context.plan.projectId,
@@ -1669,8 +1931,8 @@ export function compileSemanticScreen(
     goal: context.plan.productPurpose,
     audience: context.plan.audience,
     locale: { language: context.plan.locale, direction },
-    visualIntent:
-      `${spec.visualIntent.layoutFamily}; ${spec.visualIntent.mood}; ${spec.visualIntent.emphasis}; ${spec.visualIntent.distinctiveness}`.slice(
+      visualIntent:
+      `${spec.visualIntent.layoutFamily}; ${spec.visualIntent.mood}; ${spec.visualIntent.emphasis}; ${spec.visualIntent.distinctiveness}${visualDirection ? `; ${visualDirection.domain}/${visualDirection.composition}/${visualDirection.personality}` : ""}`.slice(
         0,
         500,
       ),
@@ -1715,14 +1977,14 @@ export function compileSemanticScreen(
           version: 1 as const,
           archetype,
           decisionTrace:
-            `${spec.visualIntent.layoutFamily} layout with ${spec.visualIntent.density} content density and ${spec.visualIntent.emphasis} emphasis.`.slice(
+            `${visualDirection ? `${visualDirection.composition} composition, ${visualDirection.hierarchy} hierarchy, ${visualDirection.personality} tone` : `${spec.visualIntent.layoutFamily} layout with ${spec.visualIntent.density} content density and ${spec.visualIntent.emphasis} emphasis`}.`.slice(
               0,
               240,
             ),
           variationSeed: `sem-${stableDigest(`${context.plan.taskId}:${spec.screenId}`).slice(-16)}`,
           focusNodeId: regionNodes[0]?.id ?? "semantic-screen-title",
           responsiveIntent:
-            `${spec.targetDevice} ${spec.layout.intent} profile; RTL-aware ordering is applied by the shared renderer adapter.`.slice(
+            `${spec.targetDevice} ${spec.layout.intent} profile${visualDirection ? `; ${visualDirection.density} density` : ""}; RTL-aware ordering is applied by the shared renderer adapter.`.slice(
               0,
               160,
             ),
@@ -1742,9 +2004,10 @@ export function compileSemanticScreen(
           sizing: "root",
           width,
           height: viewport.height - SEMANTIC_LAYOUT_RULES[spec.targetDevice].contentInset * 2,
+          axis: sideRailChoice ? "row" : "column",
           gap: SEMANTIC_LAYOUT_RULES.spacing.section,
           padding: 0,
-          children: rootChildren,
+          children: screenRootChildren,
         }),
       },
     ],
@@ -1753,7 +2016,7 @@ export function compileSemanticScreen(
   if (!checkedSchema.success)
     return {
       success: false,
-      compilerVersion: SEMANTIC_SCREEN_COMPILER_VERSION,
+      compilerVersion,
       diagnostics: checkedSchema.error.issues
         .slice(0, 12)
         .map((issue) =>
@@ -1770,7 +2033,7 @@ export function compileSemanticScreen(
     const unsupported = nativeReady.findings.some(({ code }) => code.startsWith("unsupported_"));
     return {
       success: false,
-      compilerVersion: SEMANTIC_SCREEN_COMPILER_VERSION,
+      compilerVersion,
       diagnostics: nativeReady.findings
         .slice(0, 12)
         .map(({ code, path }) =>
@@ -1781,7 +2044,7 @@ export function compileSemanticScreen(
   if (nativeReady.nodeCount > DESIGN_PROGRAM_LIMITS.nodes)
     return {
       success: false,
-      compilerVersion: SEMANTIC_SCREEN_COMPILER_VERSION,
+      compilerVersion,
       diagnostics: [
         diagnostic("COMPILER_LAYOUT_INVALID", "native_node_limit", "program.screens[0].root"),
       ],
@@ -1789,7 +2052,7 @@ export function compileSemanticScreen(
   const deterministicDigest = stableDigest(
     JSON.stringify(
       canonical({
-        compilerVersion: SEMANTIC_SCREEN_COMPILER_VERSION,
+        compilerVersion,
         spec,
         plan: {
           taskId: context.plan.taskId,
@@ -1800,12 +2063,22 @@ export function compileSemanticScreen(
         program: nativeReady.data,
       }),
     ),
+    professional ? "semc2" : "semc1",
   );
   return {
     success: true,
     program: nativeReady.data,
-    compilerVersion: SEMANTIC_SCREEN_COMPILER_VERSION,
+    compilerVersion,
     deterministicDigest,
     blockCount: spec.blocks.length,
+    ...(professional ? { variantSelections } : {}),
   };
+}
+
+export function compileSemanticScreen(value: unknown, context: SemanticScreenCompilerContext): SemanticCompileResult {
+  return compileScreen(value, context, false);
+}
+
+export function compileProfessionalVisualScreen(value: unknown, context: SemanticScreenCompilerContext): SemanticCompileResult {
+  return compileScreen(value, context, true);
 }

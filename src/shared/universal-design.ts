@@ -3,7 +3,15 @@ import { CHAT_ABORT_ORIGINS } from "./chat-cancellation.js";
 import { DESIGN_PROGRAM_VERSION, DesignProgramV1Schema } from "./design-program.js";
 import { createDefaultVisualLanguage, ProjectVisualLanguageV1Schema } from "./design-composition.js";
 import { VisualQaOutcomeV1Schema } from "./fw5-visual-qa.js";
-import { SEMANTIC_SCREEN_SPEC_VERSION, SemanticScreenSpecV1Schema } from "./semantic-screen.js";
+import {
+  PROFESSIONAL_VISUAL_COMPILER_VERSION,
+  PROFESSIONAL_VISUAL_POLICY_VERSION,
+  PROFESSIONAL_VISUAL_SPEC_VERSION,
+  PROFESSIONAL_VISUAL_TOKEN_PRECEDENCE_VERSION,
+  SEMANTIC_SCREEN_SPEC_VERSION,
+  ProfessionalVisualScreenSpecV2Schema,
+  SemanticScreenSpecV1Schema,
+} from "./semantic-screen.js";
 
 const text = (maximum: number, minimum = 1) => z.string().trim().min(minimum).max(maximum);
 const orderRef = z.number().int().min(0).max(9);
@@ -103,7 +111,7 @@ const PlannedScreenSchema = z
     dependencies: z.array(z.string().regex(/^screen-(?:0[1-9]|10)$/u)).max(8),
     scroll: z.enum(["none", "vertical"]),
     viewport: z.discriminatedUnion("preset", [
-      z.object({ preset: z.literal("mobile"), width: z.literal(390), height: z.literal(844) }).strict(),
+      z.object({ preset: z.literal("mobile"), width: z.number().int().min(320).max(430), height: z.number().int().min(568).max(1_200) }).strict(),
       z.object({ preset: z.literal("desktop"), width: z.literal(1440), height: z.literal(900) }).strict(),
     ]),
   })
@@ -127,12 +135,13 @@ export const ProjectPlanV1Schema = z
     locale: localeSchema,
     direction: z.enum(["rtl", "ltr"]),
     viewport: z.discriminatedUnion("preset", [
-      z.object({ preset: z.literal("mobile"), width: z.literal(390), height: z.literal(844) }).strict(),
+      z.object({ preset: z.literal("mobile"), width: z.number().int().min(320).max(430), height: z.number().int().min(568).max(1_200) }).strict(),
       z.object({ preset: z.literal("desktop"), width: z.literal(1440), height: z.literal(900) }).strict(),
     ]),
     screenCount: z.number().int().min(1).max(10),
     styleDirection: text(500),
     visualLanguageV1: ProjectVisualLanguageV1Schema.optional(),
+    visualLanguageSource: z.enum(["validated-project-language", "curated-default"]).optional(),
     contentDensity: z.enum(["low", "medium", "high"]),
     contentSamplePolicy: z.enum(["user-provided-only", "clearly-illustrative", "no-sample-data"]),
     accessibilityMinimums: z.array(text(180)).max(10),
@@ -150,9 +159,11 @@ export const ProjectPlanV1Schema = z
   .superRefine((plan, context) => {
     if (plan.screenCount !== plan.screens.length)
       context.addIssue({ code: "custom", path: ["screens"], message: "Screen count must match the ordered screen list." });
-    const expectedViewport = plan.platform === "mobile" ? { preset: "mobile", width: 390, height: 844 } : { preset: "desktop", width: 1440, height: 900 };
-    if (JSON.stringify(plan.viewport) !== JSON.stringify(expectedViewport))
-      context.addIssue({ code: "custom", path: ["viewport"], message: "Viewport must match the supported platform preset." });
+    const viewportMatchesPlatform = plan.platform === "mobile"
+      ? plan.viewport.preset === "mobile" && plan.viewport.width >= 320 && plan.viewport.width <= 430 && plan.viewport.height >= 568 && plan.viewport.height <= 1_200
+      : plan.viewport.preset === "desktop" && plan.viewport.width === 1440 && plan.viewport.height === 900;
+    if (!viewportMatchesPlatform)
+      context.addIssue({ code: "custom", path: ["viewport"], message: "Viewport must match a supported mobile (320–430 px) or desktop (1440 px) profile." });
     const expectedDirection = /^(?:fa|ar|ur|he)(?:-|$)/iu.test(plan.locale) ? "rtl" : "ltr";
     if (plan.direction !== expectedDirection)
       context.addIssue({ code: "custom", path: ["direction"], message: "Reading direction does not match the project locale." });
@@ -164,6 +175,8 @@ export const ProjectPlanV1Schema = z
       const expectedId = `screen-${String(index + 1).padStart(2, "0")}`;
       if (screen.order !== index || screen.screenId !== expectedId)
         context.addIssue({ code: "custom", path: ["screens", index], message: "Screen order and stable identity must be contiguous and deterministic." });
+      if (JSON.stringify(screen.viewport) !== JSON.stringify(plan.viewport))
+        context.addIssue({ code: "custom", path: ["screens", index, "viewport"], message: "Each screen must use the task's pinned viewport profile." });
       for (const target of [...screen.navigationTargets, ...screen.dependencies])
         if (!plan.screens.some(({ screenId }) => screenId === target) || target === screen.screenId)
           context.addIssue({ code: "custom", path: ["screens", index], message: "Screen relationship points to a missing or self screen." });
@@ -232,7 +245,10 @@ export const UniversalJobManifestV1Schema = z
     skills: z.array(z.object({ id: text(80), revisionId: text(120) }).strict()).max(3),
     capabilities: z.array(z.enum(["native-frame", "native-text", "native-shape", "auto-layout", "vertical-scroll", "local-placeholder-only", "pinned-brand-assets", "task-scoped-readback"])).max(12),
     layoutCapabilities: z.array(z.enum(["auto-layout", "fill-and-hug-sizing", "bounded-wrap", "vertical-scroll", "native-components", "editable-text"])).max(8),
-    semanticCompiler: z.object({ mode: z.literal("semantic-v1"), specVersion: z.literal(SEMANTIC_SCREEN_SPEC_VERSION), compilerVersion: z.literal("semantic-screen-compiler/v1") }).strict().optional(),
+    semanticCompiler: z.discriminatedUnion("mode", [
+      z.object({ mode: z.literal("semantic-v1"), specVersion: z.literal(SEMANTIC_SCREEN_SPEC_VERSION), compilerVersion: z.literal("semantic-screen-compiler/v1") }).strict(),
+      z.object({ mode: z.literal("semantic-v2"), specVersion: z.literal(PROFESSIONAL_VISUAL_SPEC_VERSION), compilerVersion: z.literal(PROFESSIONAL_VISUAL_COMPILER_VERSION), visualPolicyVersion: z.literal(PROFESSIONAL_VISUAL_POLICY_VERSION), tokenPrecedenceVersion: z.literal(PROFESSIONAL_VISUAL_TOKEN_PRECEDENCE_VERSION), tokenSource: z.enum(["pinned-brand-kit", "explicit-prompt", "validated-project-language", "curated-default"]) }).strict(),
+    ]).optional(),
     fingerprint: z.string().regex(/^ujm1-[a-f0-9]{16}$/u),
   })
   .strict()
@@ -329,7 +345,7 @@ export const UniversalDesignTraceEventSchema = z.object({
   qaFindingCodes: z.array(z.string().regex(/^[a-z0-9_-]{1,80}$/u)).max(8).optional(),
   qaCoverage: z.enum(["complete", "incomplete"]).optional(),
   compilerVersion: z.string().regex(/^[a-z0-9/-]{1,60}$/u).optional(),
-  compilerDigest: z.string().regex(/^semc1-[a-f0-9]{16}$/u).optional(),
+  compilerDigest: z.string().regex(/^semc[12]-[a-f0-9]{16}$/u).optional(),
   semanticBlockCount: z.number().int().min(0).max(24).optional(),
   semanticDiagnostics: z.array(z.object({ phase: z.enum(["SEMANTIC_INVALID", "COMPILER_UNSUPPORTED", "COMPILER_LAYOUT_INVALID"]), code: z.string().regex(/^[a-z0-9_-]{1,80}$/u), path: z.string().max(160) }).strict()).max(8).optional(),
   code: z.string().regex(/^[A-Za-z0-9_.:-]{1,100}$/u).optional(),
@@ -347,6 +363,7 @@ export function parseProjectPlanDraft(
     taskId: string;
     requestedScreenCount?: number;
     requestedTarget?: "mobile" | "desktop";
+    requestedViewport?: { width: number; height: number };
     requestedLocale?: string;
     visualLanguageFallback?: z.infer<typeof ProjectVisualLanguageV1Schema>;
     brandKit?: { id: string; revision: number; tokenHash: string; assetIds?: string[] };
@@ -363,10 +380,14 @@ export function parseProjectPlanDraft(
     findings.push({ code: "requested_count_mismatch", path: "screenCount", message: "The plan changed the screen count requested in Chat." });
   if (context.requestedTarget && draft.platform !== context.requestedTarget)
     findings.push({ code: "requested_platform_mismatch", path: "platform", message: "The plan changed the requested device family." });
+  if (context.requestedViewport && (draft.platform !== "mobile" || context.requestedViewport.width < 320 || context.requestedViewport.width > 430 || context.requestedViewport.height < 568 || context.requestedViewport.height > 1_200))
+    findings.push({ code: "requested_viewport_mismatch", path: "viewport", message: "The request's mobile viewport must stay within the supported 320–430 by 568–1,200 px range." });
   if (context.requestedLocale && draft.locale.toLocaleLowerCase() !== context.requestedLocale.toLocaleLowerCase())
     findings.push({ code: "requested_locale_mismatch", path: "locale", message: "The plan changed the language/locale of the Chat request." });
   if (findings.length) return { success: false, findings };
-  const viewport = draft.platform === "mobile" ? { preset: "mobile" as const, width: 390 as const, height: 844 as const } : { preset: "desktop" as const, width: 1440 as const, height: 900 as const };
+  const viewport = draft.platform === "mobile"
+    ? { preset: "mobile" as const, width: context.requestedViewport?.width ?? 390, height: context.requestedViewport?.height ?? 844 }
+    : { preset: "desktop" as const, width: 1440 as const, height: 900 as const };
   const screens = draft.screens.map((screen, index) => ({
     screenId: `screen-${String(index + 1).padStart(2, "0")}`,
     order: index,
@@ -409,6 +430,7 @@ export function parseProjectPlanDraft(
     screenCount: draft.screenCount,
     styleDirection: draft.styleDirection,
     visualLanguageV1: draft.visualLanguageV1 ?? context.visualLanguageFallback ?? createDefaultVisualLanguage({ styleDirection: draft.styleDirection, density: draft.contentDensity, locale: draft.locale }),
+    visualLanguageSource: draft.visualLanguageV1 ? "validated-project-language" as const : "curated-default" as const,
     contentDensity: draft.contentDensity,
     contentSamplePolicy: draft.contentSamplePolicy,
     accessibilityMinimums: draft.accessibilityMinimums,
@@ -438,10 +460,11 @@ export const UniversalScreenCheckpointSchema = z
     schemaFeedback: z.string().max(500).optional(),
     repairDispatches: z.number().int().min(0).max(3).default(0),
     program: DesignProgramV1Schema.optional(),
-    semanticSpec: SemanticScreenSpecV1Schema.optional(),
-    compilerVersion: z.literal("semantic-screen-compiler/v1").optional(),
-    compilerDigest: z.string().regex(/^semc1-[a-f0-9]{16}$/u).optional(),
+    semanticSpec: z.union([SemanticScreenSpecV1Schema, ProfessionalVisualScreenSpecV2Schema]).optional(),
+    compilerVersion: z.enum(["semantic-screen-compiler/v1", PROFESSIONAL_VISUAL_COMPILER_VERSION]).optional(),
+    compilerDigest: z.string().regex(/^semc[12]-[a-f0-9]{16}$/u).optional(),
     semanticBlockCount: z.number().int().min(1).max(24).optional(),
+    visualVariants: z.array(z.object({ blockId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,23}$/u), variantId: z.string().regex(/^[a-z-]+\.[a-z-]+$/u) }).strict()).max(24).optional(),
     fingerprint: z.string().regex(/^dpv1-[a-f0-9]{16}$/u).optional(),
     rootRef: z.string().regex(/^[A-Za-z][A-Za-z0-9._-]{0,79}$/u).optional(),
     nativeRootNodeId: z.string().min(1).max(100).optional(),

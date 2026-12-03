@@ -39,6 +39,7 @@ describe("semantic screen compiler", () => {
         fixture.domain,
         fixture.targetDevice,
         fixture.locale,
+        "viewport" in fixture ? fixture.viewport : undefined,
       );
       const result = compileSemanticScreen(spec, context);
       if (!result.success)
@@ -127,9 +128,9 @@ describe("semantic screen compiler", () => {
       "tabs",
       "timeline",
     ]);
-    expect(snapshots).toHaveLength(6);
+    expect(snapshots).toHaveLength(10);
     expect(
-      snapshots.map(
+      snapshots.slice(0, 6).map(
         ({ domain, device, locale, screenKind, family, layoutIntent, blockTypes, regions }) => ({
           domain,
           device,
@@ -169,7 +170,7 @@ describe("semantic screen compiler", () => {
         screenKind: "catalog",
         family: "commerce",
         layoutIntent: "columns",
-        blockTypes: ["search", "collection", "tabs", "detail", "list"],
+        blockTypes: ["hero", "search", "collection", "tabs", "detail", "form", "list"],
         regions: ["heading", "discovery", "product-review"],
       },
       {
@@ -179,7 +180,7 @@ describe("semantic screen compiler", () => {
         screenKind: "catalog",
         family: "commerce",
         layoutIntent: "columns",
-        blockTypes: ["search", "collection", "tabs", "detail", "list"],
+        blockTypes: ["hero", "search", "collection", "tabs", "detail", "form", "list"],
         regions: ["heading", "discovery", "product-review"],
       },
       {
@@ -203,6 +204,9 @@ describe("semantic screen compiler", () => {
         regions: ["heading", "appointment", "next-action"],
       },
     ]);
+    expect(snapshots.some(({ domain, device }) => domain === "apparel" && device === "mobile")).toBe(true);
+    expect(snapshots.some(({ domain }) => domain === "education")).toBe(true);
+    expect(snapshots.some(({ domain }) => domain === "logistics")).toBe(true);
     expect(snapshots.every(({ nativeNodes }) => nativeNodes > 20)).toBe(true);
     expect(snapshots.some(({ locale }) => locale === "fa-IR")).toBe(true);
     expect(snapshots.some(({ locale }) => locale === "en-US")).toBe(true);

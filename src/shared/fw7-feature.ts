@@ -5,6 +5,8 @@ export const PR1_NATIVE_SMOKE_VERSION = "pr1-native-smoke-v1" as const;
 export const PR1_NATIVE_SMOKE_ENABLED = import.meta.env.VITE_PR1_NATIVE_SMOKE === PR1_NATIVE_SMOKE_VERSION;
 export const PR2_SEMANTIC_COMPILER_VERSION = "semantic-screen-compiler/v1" as const;
 export const PR2_SEMANTIC_COMPILER_ENABLED = import.meta.env.VITE_PR2_SEMANTIC_COMPILER === PR2_SEMANTIC_COMPILER_VERSION;
+export const PR4_PROFESSIONAL_VISUAL_VERSION = "pr4-professional-visual-v1" as const;
+export const PR4_PROFESSIONAL_VISUAL_ENABLED = import.meta.env.VITE_PR4_PROFESSIONAL_VISUAL === PR4_PROFESSIONAL_VISUAL_VERSION;
 
 const flag = (name: string, enabledValue: string): boolean | null => {
   const value = import.meta.env[name];
@@ -23,4 +25,5 @@ export const FW7_FEATURE_FLAGS = {
   fw7: FW7_DIAGNOSTICS_ENABLED,
   pr1NativeSmoke: PR1_NATIVE_SMOKE_ENABLED,
   pr2SemanticCompiler: PR2_SEMANTIC_COMPILER_ENABLED,
+  pr4ProfessionalVisual: PR4_PROFESSIONAL_VISUAL_ENABLED,
 } as const;

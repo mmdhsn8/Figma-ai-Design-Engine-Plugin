@@ -1,11 +1,15 @@
 import { createDefaultVisualLanguage } from "../../src/shared/design-composition.js";
 import { ProjectPlanV1Schema, type ProjectPlanV1 } from "../../src/shared/universal-design.js";
 import type {
+  ProfessionalVisualScreenSpecV2,
   SemanticScreenCompilerContext,
   SemanticScreenSpecV1,
+  VisualDirectionV1,
 } from "../../src/shared/semantic-screen.js";
+import { ProfessionalVisualScreenSpecV2Schema } from "../../src/shared/semantic-screen.js";
 
-type Domain = "residential" | "apparel" | "healthcare";
+export type SemanticGalleryDomain = "residential" | "apparel" | "healthcare" | "saas" | "education" | "logistics";
+type Domain = SemanticGalleryDomain;
 type Device = "mobile" | "desktop";
 type Locale = "fa-IR" | "en-US";
 
@@ -116,6 +120,14 @@ function domainContent(domain: Domain, locale: Locale) {
       regions: ["heading", "discovery", "product-review"],
       blocks: [
         {
+          id: "lookbook",
+          priority: 1,
+          type: "hero" as const,
+          title: copy(locale, "یک انتخاب سبک برای هر روز", "An easy layer for every day"),
+          summary: copy(locale, "بافت‌های طبیعی و برش‌های ساده برای استفادهٔ روزمره.", "Natural textures and relaxed shapes, chosen for everyday wear."),
+          action: { label: copy(locale, "دیدن مجموعه", "Explore the edit"), purpose: copy(locale, "مجموعهٔ لباس‌های روزمره را مرور کنید.", "Browse the everyday apparel collection.") },
+        },
+        {
           id: "find",
           priority: 2,
           type: "search" as const,
@@ -187,6 +199,28 @@ function domainContent(domain: Domain, locale: Locale) {
           ],
         },
         {
+          id: "customize",
+          priority: 2,
+          type: "form" as const,
+          title: copy(locale, "شخصی‌سازی انتخاب", "Make it yours"),
+          submitLabel: copy(locale, "ذخیرهٔ انتخاب", "Save selection"),
+          fields: [
+            {
+              label: copy(locale, "سایز", "Size"),
+              placeholder: copy(locale, "انتخاب سایز · XS تا XL", "Choose a size · XS to XL"),
+              kind: "choice" as const,
+              required: true,
+            },
+            {
+              label: copy(locale, "جای چاپ", "Print placement"),
+              placeholder: copy(locale, "روی سینه یا پشت", "Chest or back"),
+              hint: copy(locale, "پیش‌نمایش، محل چاپ را نشان می‌دهد.", "The preview will show the print location."),
+              kind: "choice" as const,
+              required: false,
+            },
+          ],
+        },
+        {
           id: "recent",
           priority: 4,
           type: "list" as const,
@@ -208,6 +242,80 @@ function domainContent(domain: Domain, locale: Locale) {
             },
           ],
         },
+      ],
+    };
+  if (domain === "saas")
+    return {
+      purpose: "Give an operations lead a clear view of weekly activity and one useful follow-up.",
+      title: "Operations overview",
+      screenKind: "analytics" as const,
+      family: "analytics" as const,
+      layout: "split" as const,
+      regions: ["workspace-heading", "key-metrics", "activity-trend"],
+      blocks: [
+        { id: "welcome", priority: 1, type: "hero" as const, title: "A quieter Monday starts here", summary: "Review the few changes that need attention across your workspace.", action: { label: "Review activity", purpose: "Open the activity queue." } },
+        { id: "health", priority: 2, type: "metrics" as const, title: "This week", items: [
+          { label: "Tasks closed", value: "128", trend: "+12%" }, { label: "Median response", value: "2.4", unit: "h" },
+          { label: "Needs review", value: "7" }, { label: "Team capacity", value: "84", unit: "%" },
+        ] },
+        { id: "trend", priority: 3, type: "chart-summary" as const, title: "Work completed", summary: "Illustrative completed tasks by day.", points: [
+          { label: "Mon", value: 12 }, { label: "Tue", value: 18 }, { label: "Wed", value: 15 }, { label: "Thu", value: 23 },
+        ] },
+        { id: "workspace-nav", priority: 4, type: "navigation" as const, items: [
+          { label: "Overview", active: true }, { label: "Projects", active: false }, { label: "Reports", active: false }, { label: "Settings", active: false },
+        ] },
+      ],
+    };
+  if (domain === "education")
+    return {
+      purpose: copy(locale, "یادگیرنده را به دورهٔ مناسب و گام بعدی مطالعه برسانید.", "Help a learner find a suitable course and continue their next lesson."),
+      title: copy(locale, "یادگیری این هفته", "Learning this week"),
+      screenKind: "catalog" as const,
+      family: "content-first" as const,
+      layout: "columns" as const,
+      regions: ["learning-heading", "course-discovery", "learning-progress"],
+      blocks: [
+        { id: "welcome", priority: 1, type: "hero" as const, title: copy(locale, "هر روز، یک قدم جلوتر", "One useful step at a time"), summary: copy(locale, "درس‌های ذخیره‌شده و مسیرهای تازه را از همین‌جا ادامه دهید.", "Continue a saved lesson or explore a new learning path."), action: { label: copy(locale, "ادامهٔ یادگیری", "Continue learning"), purpose: copy(locale, "درس بعدی را باز کنید.", "Open the next lesson.") } },
+        { id: "courses", priority: 2, type: "collection" as const, title: copy(locale, "مسیرهای پیشنهادی", "Suggested paths"), presentation: "cards" as const, items: [
+          { title: copy(locale, "مبانی تحلیل داده", "Data analysis foundations"), detail: copy(locale, "۶ درس · سطح مقدماتی", "6 lessons · beginner"), tag: copy(locale, "محبوب", "Popular") },
+          { title: copy(locale, "نوشتن برای وب", "Writing for the web"), detail: copy(locale, "۴ درس · ۲ ساعت", "4 lessons · 2 hours") },
+          { title: copy(locale, "مدیریت پروژه", "Project management"), detail: copy(locale, "۸ درس · خودآموز", "8 lessons · self-paced") },
+        ] },
+        { id: "progress", priority: 3, type: "timeline" as const, title: copy(locale, "مسیر فعلی", "Current path"), events: [
+          { title: copy(locale, "مبانی", "Foundations"), time: copy(locale, "تکمیل‌شده", "Complete"), state: "past" as const },
+          { title: copy(locale, "تمرین نمودارها", "Chart exercises"), time: copy(locale, "گام بعدی", "Next up"), state: "current" as const },
+          { title: copy(locale, "پروژهٔ پایانی", "Final project"), time: copy(locale, "بعدتر", "Later"), state: "upcoming" as const },
+        ] },
+        { id: "saved-empty", priority: 4, type: "state" as const, state: "empty" as const, title: copy(locale, "هنوز دوره‌ای ذخیره نشده", "No saved courses yet"), description: copy(locale, "یک مسیر را برای ادامهٔ یادگیری ذخیره کنید.", "Save a learning path when you find one to continue later.") },
+        { id: "learning-nav", priority: 4, type: "navigation" as const, items: [
+          { label: copy(locale, "خانه", "Home"), active: true }, { label: copy(locale, "دوره‌ها", "Courses"), active: false }, { label: copy(locale, "پیشرفت", "Progress"), active: false },
+        ] },
+      ],
+    };
+  if (domain === "logistics")
+    return {
+      purpose: "Let a dispatcher find an illustrative shipment and act on its current status.",
+      title: "Dispatch desk",
+      screenKind: "search" as const,
+      family: "utility-dense" as const,
+      layout: "split" as const,
+      regions: ["dispatch-search", "active-shipments", "next-actions"],
+      blocks: [
+        { id: "shipment-search", priority: 1, type: "search" as const, label: "Find a shipment", placeholder: "Reference, route or status…", filters: ["In transit", "Needs review", "Today"] },
+        { id: "shipments", priority: 2, type: "list" as const, title: "Active shipments · illustrative", items: [
+          { title: "BX-1048 · North route", detail: "Depot A → Hub C · 08:40", trailing: "In transit" },
+          { title: "BX-1052 · Coastal route", detail: "Hub B → Depot D · 09:15", trailing: "Review" },
+          { title: "BX-1061 · Central route", detail: "Depot C → Hub A · 10:05", trailing: "Scheduled" },
+          { title: "BX-1064 · West route", detail: "Depot D → Hub B · 10:20", trailing: "Loading" },
+          { title: "BX-1070 · Valley route", detail: "Hub A → Depot E · 10:45", trailing: "In transit" },
+          { title: "BX-1073 · East route", detail: "Depot B → Hub D · 11:10", trailing: "Review" },
+          { title: "BX-1078 · South route", detail: "Hub C → Depot A · 11:35", trailing: "Scheduled" },
+        ] },
+        { id: "alert", priority: 3, type: "state" as const, state: "loading" as const, title: "Route update pending", description: "This sample status demonstrates an in-progress dispatch update.", actionLabel: "Refresh status" },
+        { id: "dispatch-actions", priority: 2, type: "actions" as const, items: [
+          { label: "Assign a driver", purpose: "Assign a driver to the selected illustrative shipment.", emphasis: "primary" as const },
+          { label: "Open route report", purpose: "Review the illustrative route report.", emphasis: "secondary" as const },
+        ] },
       ],
     };
   return {
@@ -326,13 +434,13 @@ export function semanticScreenGalleryFixture(
   domain: Domain,
   targetDevice: Device,
   locale: Locale,
+  mobileViewport?: { width: number; height: number },
 ): { context: SemanticScreenCompilerContext; spec: SemanticScreenSpecV1 } {
   const content = domainContent(domain, locale);
   const direction = locale === "fa-IR" ? "rtl" : "ltr";
-  const viewport =
-    targetDevice === "mobile"
-      ? { preset: "mobile" as const, width: 390 as const, height: 844 as const }
-      : { preset: "desktop" as const, width: 1440 as const, height: 900 as const };
+  const viewport: ProjectPlanV1["viewport"] = targetDevice === "mobile"
+    ? { preset: "mobile", width: mobileViewport?.width ?? 390, height: mobileViewport?.height ?? 844 }
+    : { preset: "desktop", width: 1440, height: 900 };
   const visualLanguageV1 = createDefaultVisualLanguage({
     styleDirection: `${content.family} semantic gallery`,
     density: "medium",
@@ -448,6 +556,64 @@ export function semanticScreenGalleryFixture(
   return { context: { plan, screenPlan: plan.screens[0]!, visualLanguageV1 }, spec };
 }
 
+function variantChoice(block: SemanticScreenSpecV1["blocks"][number], domain: Domain, targetDevice: Device): VisualDirectionV1["componentVariants"][number] | undefined {
+  switch (block.type) {
+    case "hero":
+      return { blockId: block.id, blockType: "hero", variant: domain === "apparel" ? "image-led-placeholder" : domain === "residential" || domain === "healthcare" ? "task-welcome" : "editorial-text" };
+    case "collection":
+      return { blockId: block.id, blockType: "collection", variant: block.presentation === "rows" ? "compact-rows" : domain === "apparel" ? "featured-first" : "balanced-grid" };
+    case "metrics":
+      return { blockId: block.id, blockType: "metrics", variant: domain === "residential" ? "highlight-first" : domain === "saas" ? "kpi-strip" : "contextual-grid" };
+    case "navigation":
+      return { blockId: block.id, blockType: "navigation", variant: targetDevice === "mobile" ? "bottom-tabs" : domain === "saas" || domain === "logistics" ? "side-rail" : "top-bar" };
+    case "search":
+      return { blockId: block.id, blockType: "search", variant: domain === "logistics" ? "compact-search" : "filter-first" };
+    case "form":
+      return { blockId: block.id, blockType: "form", variant: domain === "healthcare" && targetDevice === "desktop" ? "settings-grid" : "task-form" };
+    case "timeline":
+      return { blockId: block.id, blockType: "timeline", variant: targetDevice === "desktop" && (domain === "residential" || domain === "education") ? "progress-path" : "chronological" };
+    case "list":
+      return { blockId: block.id, blockType: "list", variant: domain === "apparel" ? "compact-rows" : domain === "logistics" ? "rich-results" : "split-detail" };
+    case "chart-summary":
+      return { blockId: block.id, blockType: "chart-summary", variant: domain === "healthcare" ? "comparison-list" : "bar-chart" };
+    default:
+      return undefined;
+  }
+}
+
+export function professionalSemanticScreenGalleryFixture(
+  domain: Domain,
+  targetDevice: Device,
+  locale: Locale,
+  mobileViewport?: { width: number; height: number },
+): { context: SemanticScreenCompilerContext; spec: ProfessionalVisualScreenSpecV2 } {
+  const { context, spec } = semanticScreenGalleryFixture(domain, targetDevice, locale, mobileViewport);
+  const visualDirectionV1: VisualDirectionV1 = {
+    version: 1,
+    domain: domain === "apparel" ? "commerce" : domain,
+    audience: domain === "residential" ? "Residents" : domain === "apparel" ? "Apparel shoppers" : domain === "healthcare" ? "People arranging care" : domain === "saas" ? "Operations leads" : domain === "education" ? "Adult learners" : "Dispatchers",
+    journey: domain === "apparel" ? "discover" : domain === "residential" ? "request-service" : domain === "healthcare" ? "book" : domain === "saas" ? "monitor" : domain === "education" ? "learn" : "resolve",
+    personality: domain === "apparel" ? "restrained-editorial" : domain === "healthcare" ? "calm-trustworthy" : domain === "saas" ? "technical" : domain === "logistics" ? "operational" : "approachable",
+    density: domain === "logistics" || domain === "saas" ? "compact" : domain === "apparel" || domain === "healthcare" ? "spacious" : "balanced",
+    hierarchy: domain === "residential" || domain === "healthcare" ? "action-first" : domain === "saas" ? "data-first" : domain === "logistics" ? "status-first" : "content-first",
+    composition: domain === "apparel" ? "product-showcase" : domain === "residential" || domain === "healthcare" ? "task-focused" : domain === "saas" ? "data-overview" : domain === "education" ? "long-form" : "rail-content",
+    imageTreatment: domain === "apparel" ? "labeled-native-placeholders" : "none",
+    componentVariants: spec.blocks.flatMap((block) => {
+      const choice = variantChoice(block, domain, targetDevice);
+      return choice ? [choice] : [];
+    }),
+  };
+  const professionalSpec = {
+    ...spec,
+    version: 2 as const,
+    visualDirectionV1,
+  };
+  return {
+    context,
+    spec: ProfessionalVisualScreenSpecV2Schema.parse(professionalSpec),
+  };
+}
+
 export const SEMANTIC_SCREEN_GALLERY = [
   { domain: "residential", targetDevice: "mobile", locale: "fa-IR" },
   { domain: "residential", targetDevice: "desktop", locale: "en-US" },
@@ -455,4 +621,8 @@ export const SEMANTIC_SCREEN_GALLERY = [
   { domain: "apparel", targetDevice: "desktop", locale: "en-US" },
   { domain: "healthcare", targetDevice: "mobile", locale: "fa-IR" },
   { domain: "healthcare", targetDevice: "desktop", locale: "en-US" },
-] as const satisfies ReadonlyArray<{ domain: Domain; targetDevice: Device; locale: Locale }>;
+  { domain: "saas", targetDevice: "desktop", locale: "en-US" },
+  { domain: "education", targetDevice: "desktop", locale: "fa-IR" },
+  { domain: "logistics", targetDevice: "desktop", locale: "en-US" },
+  { domain: "apparel", targetDevice: "mobile", locale: "fa-IR", viewport: { width: 320, height: 844 } },
+] as const satisfies ReadonlyArray<{ domain: Domain; targetDevice: Device; locale: Locale; viewport?: { width: number; height: number } }>;
