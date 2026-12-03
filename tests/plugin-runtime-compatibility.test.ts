@@ -290,7 +290,9 @@ describe("Figma main sandbox runtime compatibility", () => {
       uiBuildId: bundledBuildId, expectedDocumentId: documentId });
     expect(messages.at(-1)).toMatchObject({ type: "pr1-native-smoke-preflight-result", requestId: "pr1-preflight-readonly-01",
       phase: "eligibility", uiBuildId: bundledBuildId, pluginBuildId: bundledBuildId, compatible: true,
-      documentId, protectedDocument: true, eligible: false, reasonCode: "protected_document", pageIsEmpty: true });
+      documentId, protectedDocument: true, eligible: false,
+      reasonCode: process.env.FAD_EXPECT_PR1_NATIVE_SMOKE_BUILD === "1" ? "protected_document" : "smoke_disabled",
+      pageIsEmpty: true });
     expect(listAvailableFontsAsync).not.toHaveBeenCalled();
     expect(mock.page.children).toHaveLength(0);
     const taskId = "pr1-smoke-guard-01";
@@ -686,7 +688,37 @@ describe("Figma main sandbox runtime compatibility", () => {
     expect(mock.page.children.filter((node) => node.getPluginData("fad.multi-screen.batch-id")).map(({ id }) => id))
       .toEqual([originalRootId]);
     expect(unrelated.parent?.id).toBe(mock.page.id);
-    expect(messages.filter((message) => message.type === "design-program-render-result")).toHaveLength(3);
+    const nodeIdsBeforeReconcile = mock.nodes.map(({ id }) => id).sort();
+    const nodePluginDataBeforeReconcile = mock.nodes.map(({ id, pluginData }) => [id, [...pluginData.entries()].sort(([left], [right]) => left.localeCompare(right))]);
+    const pagePluginDataBeforeReconcile = [...pageData.entries()].sort(([left], [right]) => left.localeCompare(right));
+    const toolStateBeforeReconcile = JSON.stringify([...mock.storage.entries()].sort(([left], [right]) => left.localeCompare(right)));
+    const listFonts = vi.spyOn(mock.api, "listAvailableFontsAsync");
+    const loadFont = vi.spyOn(mock.api, "loadFontAsync");
+    const fontCallsBeforeReconcile = { list: listFonts.mock.calls.length, load: loadFont.mock.calls.length };
+    const reconciliationDiagnostics: Array<{ boundary: string }> = [];
+    const reconciled = await renderBridge({
+      type: "design-program-render", requestId: "compiled-reconcile-request-04", taskId, documentId,
+      expectedRootNodeId: originalRootId, reconcileOnly: true, program,
+    }, { onDiagnostic: (diagnostic) => reconciliationDiagnostics.push(diagnostic) });
+    expect(reconciled).toMatchObject({
+      success: true, reconcileOnly: true, nativeRootNodeId: originalRootId, nativeParentNodeId: mock.page.id,
+      uiBuildId: bundledBuildId, pluginBuildId: bundledBuildId,
+    });
+    expect(uiRequests).toContainEqual(expect.objectContaining({ type: "design-program-render", requestId: "compiled-reconcile-request-04",
+      taskId, reconcileOnly: true }));
+    expect(mock.nodes.map(({ id }) => id).sort()).toEqual(nodeIdsBeforeReconcile);
+    expect(mock.nodes.map(({ id, pluginData }) => [id, [...pluginData.entries()].sort(([left], [right]) => left.localeCompare(right))]))
+      .toEqual(nodePluginDataBeforeReconcile);
+    expect([...pageData.entries()].sort(([left], [right]) => left.localeCompare(right))).toEqual(pagePluginDataBeforeReconcile);
+    expect(JSON.stringify([...mock.storage.entries()].sort(([left], [right]) => left.localeCompare(right))))
+      .toBe(toolStateBeforeReconcile);
+    expect({ list: listFonts.mock.calls.length, load: loadFont.mock.calls.length }).toEqual(fontCallsBeforeReconcile);
+    expect(reconciliationDiagnostics.map(({ boundary }) => boundary)).toContain("ui_reconciliation_started");
+    expect(reconciliationDiagnostics.map(({ boundary }) => boundary)).toContain("ui_reconciliation_received");
+    expect(reconciliationDiagnostics.map(({ boundary }) => boundary)).not.toContain("ui_ack_validated");
+    expect(mock.page.children.filter((node) => node.getPluginData("fad.multi-screen.batch-id")).map(({ id }) => id))
+      .toEqual([originalRootId]);
+    expect(messages.filter((message) => message.type === "design-program-render-result")).toHaveLength(4);
     expect(messages.filter((message) => message.type === "task-native-inspection-result")).toHaveLength(1);
   });
 

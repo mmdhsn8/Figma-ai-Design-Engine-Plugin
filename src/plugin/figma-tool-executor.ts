@@ -55,6 +55,7 @@ const NativeGenerationAdoptionSchema = z.object({
   documentId: z.string().min(1).max(300),
   pageId: z.string().min(1).max(200),
   batchId: z.string().min(1).max(100),
+  reconcileOnly: z.literal(true).optional(),
   roots: z.array(z.object({
     screenId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,79}$/u),
     rootNodeId: z.string().min(1).max(100),
@@ -4431,7 +4432,8 @@ export function createFigmaToolExecutor(
     const state = await loadState(pageId);
     const pendingPluginWrites: Array<{ node: SceneNode; key: string; previous: string }> = [];
     const changedRefs: string[] = [];
-    let persistenceMs: number;
+    let persistenceMs = 0;
+    let stateChanged = false;
     try {
       for (const { node, screenId, ref, semanticRole } of claims) {
         const operationId = `adopt-${fingerprint(`${parsed.taskId}:${parsed.batchId}:${screenId}:${ref}`).slice(0, 24)}`;
@@ -4441,8 +4443,15 @@ export function createFigmaToolExecutor(
         if (existing) {
           if (existing.nodeId !== node.id || existing.pageId !== pageId || existing.taskId !== parsed.taskId || existing.creationOperationId !== operationId || state.operations[operationId]?.status !== "completed")
             throw new Error("A stable generated ref conflicts with previously persisted task state.");
+          if (parsed.reconcileOnly && (node.getPluginData(TASK_PLUGIN_KEY) !== parsed.taskId ||
+              node.getPluginData(CHAT_GENERATION_TASK_KEY) !== parsed.taskId ||
+              node.getPluginData(REF_PLUGIN_KEY) !== ref || node.getPluginData(OP_PLUGIN_KEY) !== operationId ||
+              node.getPluginData(FINGERPRINT_PLUGIN_KEY) !== creationFingerprint))
+            throw new Error("Read-only reconciliation could not confirm the complete native adoption receipt.");
           continue;
         }
+        if (parsed.reconcileOnly)
+          throw new Error("Read-only reconciliation found a native node without its persisted adoption receipt.");
         const priorOperation = state.operations[operationId];
         if (priorOperation && (priorOperation.creationRef !== ref || priorOperation.taskId !== parsed.taskId))
           throw new Error("Renderer adoption operation identity conflicts with persisted tool history.");
@@ -4481,10 +4490,13 @@ export function createFigmaToolExecutor(
             summary: "Verified completed native renderer output for local Phase 2 scoped editing.",
           },
         };
+        stateChanged = true;
       }
-      const persistenceStarted = Date.now();
-      await saveState(state, pageId);
-      persistenceMs = Math.max(0, Date.now() - persistenceStarted);
+      if (stateChanged) {
+        const persistenceStarted = Date.now();
+        await saveState(state, pageId);
+        persistenceMs = Math.max(0, Date.now() - persistenceStarted);
+      }
       assertTaskPageScope(parsed.documentId, pageId);
     } catch (error) {
       for (const write of pendingPluginWrites.reverse()) write.node.setPluginData(write.key, write.previous);

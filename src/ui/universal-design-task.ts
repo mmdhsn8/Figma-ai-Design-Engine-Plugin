@@ -61,7 +61,8 @@ export type UniversalDesignDependencies = {
   renderProgram(program: DesignProgramV1, requestId: string, expectedRootNodeId: string | undefined,
     contextTicket: ContextTicket | undefined, taskGeneration: string, signal: AbortSignal,
     onProgress?: (progress: DesignProgramRenderProgress) => void,
-    onDiagnostic?: (diagnostic: NativeRenderBridgeDiagnostic) => void): Promise<DesignProgramRenderResponse>;
+    onDiagnostic?: (diagnostic: NativeRenderBridgeDiagnostic) => void,
+    reconcileOnly?: boolean): Promise<DesignProgramRenderResponse>;
   onNativeRenderProgress?(screenId: string, progress: DesignProgramRenderProgress): void;
   readContext?(): Promise<ContextResponse | undefined>;
   inspectProgram(request: Extract<UIToPluginMessage, { type: "task-native-inspect" }>): Promise<NativeInspection>;
@@ -1062,8 +1063,8 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
           ...(detail.reasonCode ? { code: detail.reasonCode } : {}) }),
     });
   };
-  const save = async (snapshot: ChatTask = task) => {
-    check();
+  const save = async (snapshot: ChatTask = task, allowAborted = false) => {
+    if (!allowAborted) check();
     if (activeNativeCheckpoint) {
       const activeScreen = snapshot.universalScreens?.find((item) => item.screenId === activeNativeCheckpoint?.screenId);
       recordNativeBoundary(activeNativeCheckpoint.screenId, {
@@ -1106,7 +1107,7 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
     }));
     const pendingWrite = saveQueue.then(async () => {
       if (saveFailure) throw saveFailure.error;
-      check();
+      if (!allowAborted) check();
       try {
         return await deps.save(parsed.data);
       } catch (error) {
@@ -1116,7 +1117,7 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
     });
     saveQueue = pendingWrite.then(() => undefined, () => undefined);
     const confirmation = await pendingWrite;
-    check();
+    if (!allowAborted) check();
     const durationMs = Math.max(0, Math.round(monotonicNow() - startedAt));
     if (task.universalMetrics) {
       task.universalMetrics.persistenceMs += durationMs;
@@ -2045,37 +2046,85 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
       const estimated = estimateNativeNodes(screen.program, task);
       if (alreadyVerifiedNodes + estimated > MAX_TASK_NATIVE_NODES)
         fail("native_capacity_exceeded", `This route allows at most ${MAX_TASK_NATIVE_NODES} adopted native nodes per task; the saved screen would exceed that bound. Earlier verified screens are retained.`);
-      if ((screen.renderAttempts ?? 0) >= 3)
-        fail("native_render_retry_limit", "The saved screen reached its native render retry limit. The canvas and checkpoint were retained.");
-      screen.renderAttempts = (screen.renderAttempts ?? 0) + 1;
+      const reconcileOnly = screen.status === "rendering";
+      const savedRenderAttempts = screen.renderAttempts;
+      const priorAttempt = screen.renderAttempts ?? 0;
+      if (reconcileOnly && priorAttempt < 1)
+        fail("native_reconciliation_identity_missing", "The interrupted screen has no persisted render attempt identity. No render was started.");
+      if (!reconcileOnly && priorAttempt >= 3)
+        fail("native_render_retry_limit", "The saved program reached its native render limit without an ambiguous dispatch to reconcile. The canvas and checkpoint were retained.");
+      if (!reconcileOnly) screen.renderAttempts = priorAttempt + 1;
       transition("UNIVERSAL_COMPOSING");
-      screen.status = "rendering";
-      screen.errorCode = "render_in_flight";
-      task.universalMetrics!.nativeBatches++;
-      const renderRequestId = `${task.id}_render_${screen.screenId}_${screen.renderAttempts}`;
+      const renderOperationId = `${task.id}_render_${screen.screenId}_${reconcileOnly ? priorAttempt : screen.renderAttempts}`;
+      const renderRequestId = reconcileOnly
+        ? `${task.id}_reconcile_${screen.screenId}_${priorAttempt}`
+        : renderOperationId;
+      if (!reconcileOnly) {
+        screen.status = "rendering";
+        screen.errorCode = "render_in_flight";
+        task.universalMetrics!.nativeBatches++;
+      }
       const taskGeneration = task.generationLink?.generationId ?? `generation-${task.universalManifest?.fingerprint ?? task.id}`;
       activeNativeCheckpoint = { requestId: renderRequestId, screenId: screen.screenId, taskGeneration };
-      recordTrace({ stageId: screen.screenId, stage: "native_render", event: "render_dispatched", outcome: "started", nativeOperationId: renderRequestId, attempt: screen.renderAttempts, nodeCount: estimated });
-      await save();
-      await deps.assertAuthorized();
-      check();
-      deps.progress(`Universal design route v1 · rendering editable native screen ${stageIndex + 1}/${plan.screenCount}: ${screenPlan.name}…`);
-      const renderStarted = monotonicNow();
-      fw7Telemetry.record({ runId: task.id, taskId: task.id, screenId: screen.screenId, requestIdHash: fw7CorrelationHash(renderRequestId), boundary: "task-owner", kind: "native_render_started", stage: "native_render", operation: "design-program-render", result: "started", observedCount: estimated });
+      if (reconcileOnly) {
+        recordTrace({ stageId: screen.screenId, stage: "native_readback", event: "request_started", outcome: "started",
+          nativeOperationId: renderOperationId, attempt: priorAttempt, code: "read_only_before_resume_dispatch" });
+        recordNativeBoundary(screen.screenId, {
+          boundary: "native_readback_started", outcome: "started", eventAtMs: Date.now(),
+          operationId: renderRequestId, nativeRootNodeId: screen.nativeRootNodeId,
+          nativeParentNodeId: screen.nativeParentNodeId, pageId: screen.nativePageId ?? screen.nativeParentNodeId,
+          rejectionStage: "resume_reconciliation", reasonCode: "read_only_reconciliation_before_render",
+        });
+      }
       let response: DesignProgramRenderResponse;
+      let renderStarted = 0;
+      let dispatchStarted = false;
+      let intentCheckpointSaved = false;
       try {
+        if (!reconcileOnly) {
+          await save();
+          intentCheckpointSaved = true;
+          recordTrace({ stageId: screen.screenId, stage: "native_render", event: "dispatch_intent_persisted", outcome: "completed",
+            nativeOperationId: renderOperationId, attempt: screen.renderAttempts, nodeCount: estimated });
+        }
+        await deps.assertAuthorized();
+        check();
+        deps.progress(reconcileOnly
+          ? `Universal design route v1 · checking the existing native screen ${stageIndex + 1}/${plan.screenCount}: ${screenPlan.name}…`
+          : `Universal design route v1 · rendering editable native screen ${stageIndex + 1}/${plan.screenCount}: ${screenPlan.name}…`);
+        renderStarted = monotonicNow();
+        fw7Telemetry.record({ runId: task.id, taskId: task.id, screenId: screen.screenId, requestIdHash: fw7CorrelationHash(renderRequestId), boundary: "task-owner",
+          kind: reconcileOnly ? "native_readback_started" : "native_render_started", stage: reconcileOnly ? "native_reconcile" : "native_render",
+          operation: reconcileOnly ? "design-program-reconcile-only" : "design-program-render", result: "started",
+          ...(reconcileOnly ? {} : { observedCount: estimated }) });
+        dispatchStarted = true;
         response = await deps.renderProgram(screen.program, renderRequestId, screen.nativeRootNodeId,
           contextTicket, taskGeneration, deps.signal, (progress) => {
             if (progress.stage !== "heartbeat")
               recordNativeBoundary(screen.screenId, progress, "progress");
-            deps.onNativeRenderProgress?.(screen.screenId, progress);
+            if (!reconcileOnly) deps.onNativeRenderProgress?.(screen.screenId, progress);
           }, (diagnostic) => {
             recordNativeBoundary(screen.screenId, diagnostic);
             if (diagnostic.late && diagnostic.boundary !== "ui_late_progress" && !deps.signal.aborted)
               void save().catch(() => undefined);
-          });
+          }, reconcileOnly);
       } catch (error) {
-        const durationMs = Math.max(0, Math.round(monotonicNow() - renderStarted));
+        const durationMs = renderStarted ? Math.max(0, Math.round(monotonicNow() - renderStarted)) : 0;
+        if (!dispatchStarted) {
+          if (!reconcileOnly) {
+            screen.status = "program_saved";
+            if (savedRenderAttempts === undefined) delete screen.renderAttempts;
+            else screen.renderAttempts = savedRenderAttempts;
+            delete screen.errorCode;
+            task.universalMetrics!.nativeBatches = Math.max(0, task.universalMetrics!.nativeBatches - 1);
+            recordTrace({ stageId: screen.screenId, stage: "native_render", event: "dispatch_not_started",
+              outcome: deps.signal.aborted ? "cancelled" : "failed", nativeOperationId: renderOperationId,
+              ...(priorAttempt > 0 ? { attempt: priorAttempt } : {}), code: safeErrorCode(error) });
+            if (intentCheckpointSaved || (deps.signal.aborted && !saveFailure))
+              await save(task, deps.signal.aborted);
+          }
+          throw error;
+        }
         const attachment = error instanceof NativeRenderBridgeError ? error.attachmentEvidence : undefined;
         const attachmentMatches = Boolean(attachment && !deps.signal.aborted && screen.program && screen.fingerprint &&
           attachment.requestId === renderRequestId && attachment.taskId === task.id &&
@@ -2110,7 +2159,7 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
       const renderDurationMs = Math.max(0, Math.round(monotonicNow() - renderStarted));
       task.universalMetrics!.nativeDurationMs += renderDurationMs;
       if (!response.success) {
-        fw7Telemetry.record({ runId: task.id, taskId: task.id, screenId: screen.screenId, requestIdHash: fw7CorrelationHash(renderRequestId), rootNodeHash: fw7CorrelationHash(response.nativeRootNodeId), boundary: "task-owner", kind: "native_render_result", stage: "native_render", operation: "design-program-render", result: "failed", durationMs: renderDurationMs, reasonCode: response.errorCode ?? "native_render_failed" });
+        fw7Telemetry.record({ runId: task.id, taskId: task.id, screenId: screen.screenId, requestIdHash: fw7CorrelationHash(renderRequestId), rootNodeHash: fw7CorrelationHash(response.nativeRootNodeId), boundary: "task-owner", kind: reconcileOnly ? "resume_reconcile" : "native_render_result", stage: reconcileOnly ? "native_reconcile" : "native_render", operation: reconcileOnly ? "design-program-reconcile-only" : "design-program-render", result: "failed", durationMs: renderDurationMs, reasonCode: response.errorCode ?? "native_render_failed" });
         if ((response.screenId && response.screenId !== screen.screenId) ||
             (response.programFingerprint && response.programFingerprint !== screen.fingerprint))
           fail("native_acknowledgement_invalid", "The failed render receipt did not match this saved screen and program fingerprint; no root was adopted.");
@@ -2166,8 +2215,12 @@ export async function runUniversalDesignTask(task: ChatTask, deps: UniversalDesi
       if (nativeWarnings.length) screen.findings = [...(screen.findings ?? []).slice(0, 11), ...nativeWarnings].slice(0, 12);
       delete screen.errorCode;
       task.universalMetrics!.firstNativeProgressMs ??= Math.max(0, Math.round(monotonicNow() - runStartedAt));
-      recordTrace({ stageId: screen.screenId, stage: "native_render", event: "render_acknowledged", outcome: "completed", nativeOperationId: renderRequestId, nativeBatchId: response.nativeBatchId, attempt: screen.renderAttempts, durationMs: renderDurationMs, nodeCount: response.nativeNodeCount, qaFindingCodes: nativeWarnings.map(({ code }) => code).slice(0, 8), qaCoverage: "complete" });
-      fw7Telemetry.record({ runId: task.id, taskId: task.id, screenId: screen.screenId, requestIdHash: fw7CorrelationHash(renderRequestId), rootNodeHash: fw7CorrelationHash(response.nativeRootNodeId), boundary: "task-owner", kind: "native_render_result", stage: "native_render", operation: "design-program-render", result: "applied", durationMs: renderDurationMs, observedCount: response.nativeNodeCount });
+      recordTrace({ stageId: screen.screenId, stage: reconcileOnly ? "native_readback" : "native_render",
+        event: reconcileOnly ? "readback_completed" : "render_acknowledged", outcome: "completed",
+        nativeOperationId: reconcileOnly ? renderOperationId : renderRequestId, nativeBatchId: response.nativeBatchId,
+        attempt: screen.renderAttempts, durationMs: renderDurationMs, nodeCount: response.nativeNodeCount,
+        qaFindingCodes: nativeWarnings.map(({ code }) => code).slice(0, 8), qaCoverage: "complete" });
+      fw7Telemetry.record({ runId: task.id, taskId: task.id, screenId: screen.screenId, requestIdHash: fw7CorrelationHash(renderRequestId), rootNodeHash: fw7CorrelationHash(response.nativeRootNodeId), boundary: "task-owner", kind: reconcileOnly ? "resume_reconcile" : "native_render_result", stage: reconcileOnly ? "native_reconcile" : "native_render", operation: reconcileOnly ? "design-program-reconcile-only" : "design-program-render", result: "applied", durationMs: renderDurationMs, ...(reconcileOnly ? {} : { observedCount: response.nativeNodeCount }) });
       await save();
     }
 

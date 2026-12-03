@@ -343,6 +343,7 @@ export const UIToPluginSchema = z.discriminatedUnion("type", [
       uiBuildId: z.string().min(1).max(100).optional(),
       brandKit: PinnedBrandKitSchema.optional(),
       expectedRootNodeId: z.string().min(1).max(100).optional(),
+      reconcileOnly: z.literal(true).optional(),
       pr1NativeSmokeAuthorization: z.object({
         version: z.literal("pr1-native-smoke-v1"),
         fixture: z.enum(["minimal", "persian-dashboard"]),
@@ -355,6 +356,8 @@ export const UIToPluginSchema = z.discriminatedUnion("type", [
     })
     .strict()
     .superRefine((request, context) => {
+      if (request.reconcileOnly && request.pr1NativeSmokeAuthorization)
+        context.addIssue({ code: "custom", path: ["reconcileOnly"], message: "PR-1 smoke fixtures do not use Universal recovery reconciliation." });
       if (request.program.screens.length !== 1)
         context.addIssue({ code: "custom", path: ["program", "screens"], message: "Chat renders one checkpointed screen per native request." });
     }),
@@ -715,6 +718,7 @@ export const PluginToUISchema = z.discriminatedUnion("type", [
       nativeParentNodeId: z.string().min(1).max(100).optional(),
       nativeNodeCount: z.number().int().nonnegative().max(300).optional(),
       operationCount: z.number().int().nonnegative().max(10_000).optional(),
+      reconcileOnly: z.literal(true).optional(),
       receiptId: z.string().regex(/^nrr-[a-f0-9]{16}$/u).optional(),
       geometryCoverage: z.enum(["complete", "incomplete"]).optional(),
       geometryAttempt: z.number().int().min(1).max(20).optional(),
@@ -731,6 +735,7 @@ export const PluginToUISchema = z.discriminatedUnion("type", [
       taskId: z.string().regex(/^[A-Za-z0-9_-]{8,60}$/u),
       taskGeneration: z.string().min(1).max(120).optional(),
       success: z.boolean(),
+      reconcileOnly: z.literal(true).optional(),
       screenId: z.string().regex(/^screen-(?:0[1-9]|10)$/u).optional(),
       rootRef: z.string().regex(/^[A-Za-z][A-Za-z0-9._-]{0,79}$/u).optional(),
       nativeRootNodeId: z.string().min(1).max(100).optional(),

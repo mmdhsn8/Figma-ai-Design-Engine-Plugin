@@ -16,6 +16,7 @@ export type NativeRenderBridgeDiagnostic = {
   boundary: "ui_request_sent" | "ui_request_dispatched" | "ui_ack_received" | "ui_ack_validated" |
     "ui_progress_rejected" | "ui_ack_rejected" | "ui_ack_timeout" | "ui_ack_confirmation_dispatched" |
     "ui_ack_confirmation_dispatch_failed" | "ui_late_progress" | "ui_late_ack_received" | "ui_late_ack_rejected" |
+    "ui_reconciliation_started" | "ui_reconciliation_received" | "ui_reconciliation_failed" |
     "native_readback_started" | "native_readback_received" | "native_readback_failed" | "native_readback_validated" |
     "checkpoint_save_started" | "checkpoint_confirmed";
   outcome: "started" | "completed" | "failed";
@@ -99,6 +100,11 @@ function expectedNextNativeBoundary(lastStage: string | undefined): string {
     adoption_registration_started: "adoption_registration_completed",
     adoption_registration_completed: "adoption_persistence_completed",
     adoption_persistence_completed: "ack_dispatching",
+    reconciliation_completed: "adoption_registration_started",
+    adoption_receipt_confirmed: "adoption_state_confirmed",
+    adoption_state_confirmed: "reconciliation_response_dispatching",
+    reconciliation_response_dispatching: "reconciliation_response_posted",
+    reconciliation_response_posted: "ui_reconciliation_received",
     native_api_progress: "native_api_progress_or_next_renderer_stage",
     ack_dispatching: "ack_posted",
     ack_posted: "ui_ack_received",
@@ -235,6 +241,10 @@ export function renderDesignProgramBridge(
     const reportBoundary = (diagnostic: NativeRenderBridgeDiagnostic) => {
       try { options.onDiagnostic?.(diagnostic); } catch { /* Diagnostics must not affect native render acknowledgement. */ }
     };
+    const reportRejectedBoundary = (diagnostic: Omit<NativeRenderBridgeDiagnostic, "boundary">) => reportBoundary({
+      ...diagnostic,
+      boundary: request.reconcileOnly ? "ui_reconciliation_failed" : "ui_ack_rejected",
+    });
     const removeActiveListeners = () => {
       if (idleTimer !== undefined) window.clearTimeout(idleTimer);
       if (hardTimer !== undefined) window.clearTimeout(hardTimer);
@@ -277,7 +287,9 @@ export function renderDesignProgramBridge(
       const durationMs = elapsed();
       pushLateObserver();
       finish();
-      renderAckDiagnostic({ stage: "ui", event: kind === "timeout" ? "ack_timeout" : "render_cancelled",
+      renderAckDiagnostic({ stage: "ui", event: request.reconcileOnly
+          ? kind === "timeout" ? "reconciliation_timeout" : "reconciliation_cancelled"
+          : kind === "timeout" ? "ack_timeout" : "render_cancelled",
         eventAtMs: Date.now(), elapsedMs: durationMs, taskId: request.taskId,
         taskGeneration: request.taskGeneration, taskGenerationHash: fw7CorrelationHash(request.taskGeneration),
         requestId: request.requestId, requestIdHash: fw7CorrelationHash(request.requestId),
@@ -287,24 +299,32 @@ export function renderDesignProgramBridge(
         dispatchState: "sent", observedAttachment: observedRootAttached,
         nativeRootNodeId: observedRootNodeId, nativeParentNodeId: observedParentNodeId, pageId: observedPageId,
         receiptProduced: false, receiptValid: false, ownershipValidated: false,
-        checkpointState: "pre-render-checkpoint-confirmed; native-result-unconfirmed",
-        rejectionStage: kind === "timeout" ? "ack_deadline" : "stop_signal",
-        reason: kind === "timeout" ? "render_absolute_deadline" : "task_stopped" });
-      reportBoundary({ boundary: kind === "timeout" ? "ui_ack_timeout" : "ui_ack_rejected", outcome: "failed",
+        operationMode: request.reconcileOnly ? "read_only_reconciliation" : "native_render",
+        checkpointState: request.reconcileOnly ? "ambiguous_render_checkpoint" : "pre-render-checkpoint-confirmed; native-result-unconfirmed",
+        rejectionStage: request.reconcileOnly ? kind === "timeout" ? "reconciliation_deadline" : "stop_signal"
+          : kind === "timeout" ? "ack_deadline" : "stop_signal",
+        reason: request.reconcileOnly ? kind === "timeout" ? "reconciliation_absolute_deadline" : "task_stopped"
+          : kind === "timeout" ? "render_absolute_deadline" : "task_stopped" });
+      reportBoundary({ boundary: request.reconcileOnly ? "ui_reconciliation_failed" : kind === "timeout" ? "ui_ack_timeout" : "ui_ack_rejected", outcome: "failed",
         eventAtMs: Date.now(), elapsedMs: durationMs, uiBuildId, nativeRootNodeId: observedRootNodeId,
         nativeParentNodeId: observedParentNodeId, pageId: observedPageId, rootAttached: observedRootAttached,
         lastProgressStage, lastProgressSequence, lastProgressAgeMs: Math.max(0, Date.now() - lastProgressAt),
         lastStageAgeMs: Math.max(0, Date.now() - lastProgressStageAt),
         progressCount, progressSilenceReported, absoluteBudgetMs,
-        rejectionStage: kind === "timeout" ? "ack_deadline" : "stop_signal",
+        rejectionStage: request.reconcileOnly ? kind === "timeout" ? "reconciliation_deadline" : "stop_signal"
+          : kind === "timeout" ? "ack_deadline" : "stop_signal",
         expectedNextBoundary: expectedNextNativeBoundary(lastProgressSequence ? lastProgressStage : undefined),
-        reasonCode: kind === "timeout" ? "render_absolute_deadline" : "task_stopped" });
+        reasonCode: kind === "timeout" ? request.reconcileOnly ? "reconciliation_response_timeout" : "render_absolute_deadline" : "task_stopped" });
       if (kind === "timeout") reject(new NativeRenderBridgeError(
-        "Figma did not acknowledge the render before its bounded deadline. Any attached root is retained; Resume will reconcile the saved screen identity.",
-        "native_render_ack_timeout"));
+        request.reconcileOnly
+          ? "Figma did not complete read-only reconciliation before its bounded deadline. No new native render was started."
+          : "Figma did not acknowledge the render before its bounded deadline. Any attached root is retained; Resume will reconcile the saved screen identity.",
+        request.reconcileOnly ? "native_reconciliation_timeout" : "native_render_ack_timeout"));
       else reject(new NativeRenderBridgeError(
-        "The task stopped while native rendering was in flight. Any attached root is retained for reconciliation on Resume.",
-        "native_render_cancelled"));
+        request.reconcileOnly
+          ? "The task stopped during read-only reconciliation. No new native render was started."
+          : "The task stopped while native rendering was in flight. Any attached root is retained for reconciliation on Resume.",
+        request.reconcileOnly ? "native_reconciliation_cancelled" : "native_render_cancelled"));
     };
     const resetIdleTimer = () => {
       if (idleTimer !== undefined) window.clearTimeout(idleTimer);
@@ -434,7 +454,7 @@ export function renderDesignProgramBridge(
           receiptValid: Boolean(evidence), ownershipValidated: Boolean(evidence),
           checkpointState: "not_confirmed", rejectionStage: "response_schema", issuePaths,
           reason: evidence ? "invalid_non_ownership_response_field" : "invalid_or_incomplete_ownership_evidence" });
-        reportBoundary({ boundary: "ui_ack_rejected", outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
+        reportRejectedBoundary({ outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
           uiBuildId, pluginBuildId: typeof rawMessage.pluginBuildId === "string" ? rawMessage.pluginBuildId : undefined,
           nativeRootNodeId: typeof rawMessage.nativeRootNodeId === "string" ? rawMessage.nativeRootNodeId : undefined,
           nativeParentNodeId: typeof rawMessage.nativeParentNodeId === "string" ? rawMessage.nativeParentNodeId : undefined,
@@ -451,6 +471,20 @@ export function renderDesignProgramBridge(
         return;
       }
       if (parsed.data.type === "design-program-render-progress") {
+        if (Boolean(parsed.data.reconcileOnly) !== Boolean(request.reconcileOnly)) {
+          renderAckDiagnostic({ stage: "ui", event: request.reconcileOnly ? "reconciliation_rejected" : "progress_rejected",
+            eventAtMs: Date.now(), elapsedMs: elapsed(), taskId: request.taskId,
+            requestIdHash: fw7CorrelationHash(request.requestId), screenId: expectedScreenId,
+            responseType: parsed.data.type, uiBuildId, pluginBuildId: parsed.data.pluginBuildId,
+            rejectionStage: "operation_mode", reason: "progress_mode_mismatch" });
+          reportRejectedBoundary({ outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(), uiBuildId,
+            pluginBuildId: parsed.data.pluginBuildId, nativeStage: parsed.data.stage,
+            rejectionStage: "operation_mode", reasonCode: "progress_mode_mismatch" });
+          finish();
+          reject(new NativeRenderBridgeError("The Figma progress response belongs to a different native operation mode.",
+            "native_render_operation_mode_mismatch"));
+          return;
+        }
         recordProgress(parsed.data);
         return;
       }
@@ -461,17 +495,30 @@ export function renderDesignProgramBridge(
           pluginBuildId: parsed.data.pluginBuildId ?? "unknown", attached: false,
           receiptProduced: false, receiptValid: false, ownershipValidated: false,
           checkpointState: "not_confirmed", rejectionStage: "plugin_protocol", reason: "protocol_error" });
-        reportBoundary({ boundary: "ui_ack_rejected", outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
+        reportRejectedBoundary({ outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
           uiBuildId, pluginBuildId: parsed.data.pluginBuildId, rejectionStage: "plugin_protocol", reasonCode: "protocol_error" });
         finish();
         reject(new NativeRenderBridgeError("The Figma plugin rejected the native render protocol request. Reload both runtimes before resuming.", "native_render_protocol_error"));
         return;
       }
       if (parsed.data.type !== "design-program-render-result") {
-        reportBoundary({ boundary: "ui_ack_rejected", outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
+        reportRejectedBoundary({ outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
           uiBuildId, rejectionStage: "response_type", reasonCode: "unexpected_response_type" });
         finish();
         reject(new NativeRenderBridgeError("Figma returned an unexpected response for the native render request.", "native_render_unexpected_response"));
+        return;
+      }
+      if (Boolean(parsed.data.reconcileOnly) !== Boolean(request.reconcileOnly)) {
+        renderAckDiagnostic({ stage: "ui", event: request.reconcileOnly ? "reconciliation_rejected" : "ack_rejected",
+          eventAtMs: Date.now(), elapsedMs: elapsed(), taskId: request.taskId,
+          requestIdHash: fw7CorrelationHash(request.requestId), screenId: expectedScreenId,
+          responseType: parsed.data.type, uiBuildId, pluginBuildId: parsed.data.pluginBuildId,
+          rejectionStage: "operation_mode", reason: "response_mode_mismatch" });
+        reportRejectedBoundary({ outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(), uiBuildId,
+          pluginBuildId: parsed.data.pluginBuildId, rejectionStage: "operation_mode", reasonCode: "response_mode_mismatch" });
+        finish();
+        reject(new NativeRenderBridgeError("The Figma response belongs to a different native operation mode.",
+          "native_render_operation_mode_mismatch"));
         return;
       }
       if (parsed.data.taskId !== request.taskId) {
@@ -481,7 +528,7 @@ export function renderDesignProgramBridge(
           pluginBuildId: parsed.data.pluginBuildId ?? "unknown", attached: false,
           receiptProduced: false, receiptValid: false, ownershipValidated: false,
           checkpointState: "not_confirmed", rejectionStage: "task_correlation", reason: "task_id_mismatch" });
-        reportBoundary({ boundary: "ui_ack_rejected", outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
+        reportRejectedBoundary({ outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
           uiBuildId, pluginBuildId: parsed.data.pluginBuildId, rejectionStage: "task_correlation", reasonCode: "task_id_mismatch" });
         finish();
         reject(new NativeRenderBridgeError("The native render response belongs to a different task.", "native_render_task_mismatch"));
@@ -491,7 +538,7 @@ export function renderDesignProgramBridge(
         const ackReceiptId = parsed.data.success && parsed.data.nativeRootNodeId && parsed.data.screenId && parsed.data.adoptionOperationIds
           ? nativeRenderReceiptId({ requestId: request.requestId, taskId: request.taskId, screenId: parsed.data.screenId,
               rootNodeId: parsed.data.nativeRootNodeId, operationIds: parsed.data.adoptionOperationIds }) : undefined;
-        reportBoundary({ boundary: "ui_ack_received", outcome: "completed", eventAtMs: Date.now(), elapsedMs: elapsed(),
+        if (!request.reconcileOnly) reportBoundary({ boundary: "ui_ack_received", outcome: "completed", eventAtMs: Date.now(), elapsedMs: elapsed(),
           uiBuildId, pluginBuildId: parsed.data.pluginBuildId, nativeRootNodeId: parsed.data.nativeRootNodeId,
           nativeParentNodeId: parsed.data.nativeParentNodeId, pageId: observedPageId, receiptId: ackReceiptId,
           rootAttached: Boolean(parsed.data.nativeRootNodeId), reasonCode: parsed.data.errorCode });
@@ -512,7 +559,7 @@ export function renderDesignProgramBridge(
           responseType: parsed.data.type, nativeRootNodeId: parsed.data.nativeRootNodeId, nativeParentNodeId: parsed.data.nativeParentNodeId,
           attached: Boolean(evidence), receiptProduced: Boolean(parsed.data.adoptionOperationIds?.length), receiptValid: Boolean(evidence),
           ownershipValidated: Boolean(evidence), checkpointState: "not_confirmed", rejectionStage: "task_generation", reason: "task_generation_mismatch" });
-        reportBoundary({ boundary: "ui_ack_rejected", outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
+        reportRejectedBoundary({ outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
           uiBuildId, pluginBuildId: parsed.data.pluginBuildId, nativeRootNodeId: parsed.data.nativeRootNodeId,
           nativeParentNodeId: parsed.data.nativeParentNodeId, rootAttached: Boolean(evidence), ownershipValidated: Boolean(evidence),
           rejectionStage: "task_generation", reasonCode: "task_generation_mismatch" });
@@ -530,7 +577,7 @@ export function renderDesignProgramBridge(
           attached: Boolean(evidence), receiptProduced: Boolean(parsed.data.adoptionOperationIds?.length),
           receiptValid: Boolean(evidence), ownershipValidated: Boolean(evidence), checkpointState: "not_confirmed",
           rejectionStage: "build_identity", reason: "runtime_build_mismatch" });
-        reportBoundary({ boundary: "ui_ack_rejected", outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
+        reportRejectedBoundary({ outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
           uiBuildId, pluginBuildId: parsed.data.pluginBuildId, nativeRootNodeId: parsed.data.nativeRootNodeId,
           nativeParentNodeId: parsed.data.nativeParentNodeId, rootAttached: Boolean(evidence), ownershipValidated: Boolean(evidence),
           rejectionStage: "build_identity", reasonCode: "runtime_build_mismatch" });
@@ -544,14 +591,14 @@ export function renderDesignProgramBridge(
         parsed.data.nativeBatchId === request.program.id && parsed.data.nativeParentNodeId !== undefined;
       if (parsed.data.success && !identityMatches) {
         const evidence = attachmentEvidence(raw, request, uiBuildId);
-        renderAckDiagnostic({ stage: "ui", event: "ack_rejected", eventAtMs: Date.now(), elapsedMs: elapsed(), taskId: request.taskId,
+        renderAckDiagnostic({ stage: "ui", event: request.reconcileOnly ? "reconciliation_rejected" : "ack_rejected", eventAtMs: Date.now(), elapsedMs: elapsed(), taskId: request.taskId,
           requestIdHash: fw7CorrelationHash(request.requestId), screenId: parsed.data.screenId,
           requestType: wireRequest.type, responseType: parsed.data.type, uiBuildId, pluginBuildId: parsed.data.pluginBuildId,
           nativeRootNodeId: parsed.data.nativeRootNodeId, nativeParentNodeId: parsed.data.nativeParentNodeId,
           attached: Boolean(evidence), receiptProduced: Boolean(parsed.data.adoptionOperationIds?.length),
           receiptValid: Boolean(evidence), ownershipValidated: Boolean(evidence), checkpointState: "not_confirmed",
           rejectionStage: "ownership_identity", reason: "render_identity_mismatch" });
-        reportBoundary({ boundary: "ui_ack_rejected", outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
+        reportRejectedBoundary({ outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
           uiBuildId, pluginBuildId: parsed.data.pluginBuildId, nativeRootNodeId: parsed.data.nativeRootNodeId,
           nativeParentNodeId: parsed.data.nativeParentNodeId, rootAttached: Boolean(evidence), ownershipValidated: Boolean(evidence),
           rejectionStage: "ownership_identity", reasonCode: "render_identity_mismatch" });
@@ -561,7 +608,7 @@ export function renderDesignProgramBridge(
         return;
       }
       if (!parsed.data.success && parsed.data.screenId && parsed.data.screenId !== expectedScreenId) {
-        reportBoundary({ boundary: "ui_ack_rejected", outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
+        reportRejectedBoundary({ outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
           uiBuildId, pluginBuildId: parsed.data.pluginBuildId, nativeRootNodeId: parsed.data.nativeRootNodeId,
           nativeParentNodeId: parsed.data.nativeParentNodeId, rejectionStage: "screen_correlation", reasonCode: "screen_id_mismatch" });
         finish();
@@ -571,7 +618,7 @@ export function renderDesignProgramBridge(
       const receiptId = parsed.data.success && parsed.data.nativeRootNodeId && parsed.data.adoptionOperationIds
         ? nativeRenderReceiptId({ requestId: request.requestId, taskId: request.taskId, screenId: parsed.data.screenId!,
             rootNodeId: parsed.data.nativeRootNodeId, operationIds: parsed.data.adoptionOperationIds }) : undefined;
-      renderAckDiagnostic({ stage: "ui", event: "ack_received", eventAtMs: Date.now(), elapsedMs: elapsed(), taskId: request.taskId,
+      if (!request.reconcileOnly) renderAckDiagnostic({ stage: "ui", event: "ack_received", eventAtMs: Date.now(), elapsedMs: elapsed(), taskId: request.taskId,
         taskGenerationHash: fw7CorrelationHash(request.taskGeneration),
         requestIdHash: fw7CorrelationHash(request.requestId), screenId: parsed.data.screenId ?? expectedScreenId,
         requestType: wireRequest.type, responseType: parsed.data.type, uiBuildId,
@@ -583,31 +630,43 @@ export function renderDesignProgramBridge(
         rendererGeometryReadback: parsed.data.success ? "complete" : parsed.data.errorCode,
         taskNativeReadback: "pending",
         checkpointState: "ui_task_checkpoint_pending", rejectionStage: "none", reason: parsed.data.errorCode ?? "none" });
-      renderAckDiagnostic({ stage: "ui", event: "ack_validated", eventAtMs: Date.now(), elapsedMs: elapsed(), taskId: request.taskId,
+      renderAckDiagnostic({ stage: "ui", event: request.reconcileOnly ? "reconciliation_validated" : "ack_validated", eventAtMs: Date.now(), elapsedMs: elapsed(), taskId: request.taskId,
         taskGenerationHash: fw7CorrelationHash(request.taskGeneration), requestIdHash: fw7CorrelationHash(request.requestId),
         screenId: parsed.data.screenId ?? expectedScreenId, nativeRootNodeId: parsed.data.nativeRootNodeId,
         nativeParentNodeId: parsed.data.nativeParentNodeId, pageId: observedPageId, receiptId,
         uiBuildId, pluginBuildId: parsed.data.pluginBuildId, ownershipValidated: parsed.data.success,
         rejectionStage: parsed.data.success ? "none" : "renderer_result", reason: parsed.data.errorCode ?? "valid_ack" });
-      reportBoundary({ boundary: parsed.data.success ? "ui_ack_validated" : "ui_ack_rejected",
+      reportBoundary({ boundary: request.reconcileOnly
+          ? parsed.data.success ? "ui_reconciliation_received" : "ui_reconciliation_failed"
+          : parsed.data.success ? "ui_ack_validated" : "ui_ack_rejected",
         outcome: parsed.data.success ? "completed" : "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
         uiBuildId, pluginBuildId: parsed.data.pluginBuildId, nativeRootNodeId: parsed.data.nativeRootNodeId,
         nativeParentNodeId: parsed.data.nativeParentNodeId, pageId: observedPageId, receiptId,
         rootAttached: Boolean(parsed.data.nativeRootNodeId), ownershipValidated: parsed.data.success,
         rejectionStage: parsed.data.success ? undefined : "renderer_result", reasonCode: parsed.data.errorCode });
-      fw7Telemetry.record({
-        runId: request.taskId, taskId: request.taskId, screenId: parsed.data.screenId ?? request.program.screens[0]?.id,
-        requestIdHash: fw7CorrelationHash(request.requestId), boundary: "ui-plugin", kind: "bridge_ack_received",
-        stage: "native_render", operation: "design-program-render-result", result: "received", counter: "uiPluginAcksReceived",
-      });
-      fw7Telemetry.record({
-        runId: request.taskId, taskId: request.taskId, screenId: parsed.data.screenId ?? request.program.screens[0]?.id,
-        requestIdHash: fw7CorrelationHash(request.requestId), boundary: "ui-plugin", kind: "native_render_result",
-        stage: "native_render", operation: "design-program-render", result: parsed.data.success ? "applied" : "failed",
-        ...(parsed.data.success
-          ? { observedCount: parsed.data.nativeNodeCount }
-          : { observedCount: parsed.data.attachedNodeCount, reasonCode: parsed.data.errorCode ?? "native_render_failed" }),
-      });
+      if (request.reconcileOnly) {
+        fw7Telemetry.record({
+          runId: request.taskId, taskId: request.taskId, screenId: parsed.data.screenId ?? request.program.screens[0]?.id,
+          requestIdHash: fw7CorrelationHash(request.requestId), boundary: "ui-plugin", kind: "native_readback_result",
+          stage: "native_reconcile", operation: "design-program-reconcile-only",
+          result: parsed.data.success ? "confirmed" : "failed", observedCount: parsed.data.nativeNodeCount ?? parsed.data.attachedNodeCount,
+          reasonCode: parsed.data.errorCode,
+        });
+      } else {
+        fw7Telemetry.record({
+          runId: request.taskId, taskId: request.taskId, screenId: parsed.data.screenId ?? request.program.screens[0]?.id,
+          requestIdHash: fw7CorrelationHash(request.requestId), boundary: "ui-plugin", kind: "bridge_ack_received",
+          stage: "native_render", operation: "design-program-render-result", result: "received", counter: "uiPluginAcksReceived",
+        });
+        fw7Telemetry.record({
+          runId: request.taskId, taskId: request.taskId, screenId: parsed.data.screenId ?? request.program.screens[0]?.id,
+          requestIdHash: fw7CorrelationHash(request.requestId), boundary: "ui-plugin", kind: "native_render_result",
+          stage: "native_render", operation: "design-program-render", result: parsed.data.success ? "applied" : "failed",
+          ...(parsed.data.success
+            ? { observedCount: parsed.data.nativeNodeCount }
+            : { observedCount: parsed.data.attachedNodeCount, reasonCode: parsed.data.errorCode ?? "native_render_failed" }),
+        });
+      }
       finish();
       resolve(parsed.data);
     };
@@ -621,28 +680,40 @@ export function renderDesignProgramBridge(
       taskGenerationHash: fw7CorrelationHash(request.taskGeneration), requestId: request.requestId,
       requestIdHash: fw7CorrelationHash(request.requestId), screenId: expectedScreenId,
       requestType: wireRequest.type, uiBuildId, expectedRootRef, expectedProgramFingerprint: expectedFingerprint,
-      absoluteBudgetMs, checkpointState: "program_saved_before_dispatch", dispatchState: "post_message_start" });
+      operationMode: request.reconcileOnly ? "read_only_reconciliation" : "native_render",
+      absoluteBudgetMs, checkpointState: request.reconcileOnly ? "ambiguous_render_checkpoint" : "program_saved_before_dispatch",
+      dispatchState: "post_message_start" });
     reportBoundary({ boundary: "ui_request_sent", outcome: "started", eventAtMs: Date.now(), elapsedMs: elapsed(), uiBuildId });
+    if (request.reconcileOnly) reportBoundary({ boundary: "ui_reconciliation_started", outcome: "started",
+      eventAtMs: Date.now(), elapsedMs: elapsed(), uiBuildId, operationId: request.requestId,
+      reasonCode: "read_only_resume_reconciliation" });
     try {
       parent.postMessage({ pluginMessage: wireRequest }, "*");
       resetIdleTimer();
     }
     catch {
-      reportBoundary({ boundary: "ui_ack_rejected", outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
+      reportRejectedBoundary({ outcome: "failed", eventAtMs: Date.now(), elapsedMs: elapsed(),
         uiBuildId, rejectionStage: "transport_dispatch", reasonCode: "post_message_failed" });
       finish();
-      reject(new NativeRenderBridgeError("Figma could not receive the native render request. Resume after reopening the plugin.", "native_render_transport_failed"));
+      reject(new NativeRenderBridgeError(request.reconcileOnly
+        ? "Figma could not receive the read-only reconciliation request. No new native render was started."
+        : "Figma could not receive the native render request. Resume after reopening the plugin.",
+        request.reconcileOnly ? "native_reconciliation_transport_failed" : "native_render_transport_failed"));
       return;
     }
     fw7Telemetry.record({
       runId: request.taskId, taskId: request.taskId, screenId: request.program.screens[0]?.id,
-      requestIdHash: fw7CorrelationHash(request.requestId), boundary: "ui-plugin", kind: "bridge_dispatch",
-      stage: "native_render", operation: "design-program-render", result: "started", counter: "uiPluginDispatches",
+      requestIdHash: fw7CorrelationHash(request.requestId), boundary: "ui-plugin",
+      kind: request.reconcileOnly ? "resume_reconcile" : "bridge_dispatch",
+      stage: request.reconcileOnly ? "native_reconcile" : "native_render",
+      operation: request.reconcileOnly ? "design-program-reconcile-only" : "design-program-render",
+      result: "started", ...(request.reconcileOnly ? {} : { counter: "uiPluginDispatches" as const }),
     });
     renderAckDiagnostic({ stage: "ui", event: "request_dispatched", eventAtMs: Date.now(), elapsedMs: elapsed(), taskId: request.taskId,
       taskGeneration: request.taskGeneration, taskGenerationHash: fw7CorrelationHash(request.taskGeneration),
       requestId: request.requestId, requestIdHash: fw7CorrelationHash(request.requestId), screenId: expectedScreenId,
       requestType: wireRequest.type, uiBuildId, expectedRootRef, expectedProgramFingerprint: expectedFingerprint,
+      operationMode: request.reconcileOnly ? "read_only_reconciliation" : "native_render",
       pageId: undefined, absoluteBudgetMs, maxLegalNodes: DESIGN_PROGRAM_LIMITS.nodes,
       checkpointState: "program_saved_before_dispatch", dispatchState: "sent" });
     reportBoundary({ boundary: "ui_request_dispatched", outcome: "completed", eventAtMs: Date.now(), elapsedMs: elapsed(), uiBuildId });
@@ -799,17 +870,18 @@ function receiveLateRenderMessage(event: MessageEvent): void {
   if (!parsed.success || parsed.data.type !== "design-program-render-result") return;
   const request = observer.request;
   const result = parsed.data;
-  const evidence = attachmentEvidence(raw, request, observer.uiBuildId);
+  const evidence = request.reconcileOnly ? undefined : attachmentEvidence(raw, request, observer.uiBuildId);
   const expectedFingerprint = renderFingerprint(request);
   const expectedScreenId = request.program.screens[0]?.id;
-  const identityMatches = result.taskId === request.taskId && result.screenId === expectedScreenId &&
+  const identityMatches = Boolean(result.reconcileOnly) === Boolean(request.reconcileOnly) &&
+    result.taskId === request.taskId && result.screenId === expectedScreenId &&
     result.programFingerprint === expectedFingerprint && result.rootRef === (expectedScreenId ? designProgramNativeRootRef(request.program.id, expectedScreenId) : undefined) &&
     result.nativeBatchId === request.program.id && result.uiBuildId === observer.uiBuildId && result.pluginBuildId === observer.uiBuildId &&
     (!request.taskGeneration || result.taskGeneration === request.taskGeneration);
   const receiptId = result.success && result.nativeRootNodeId && result.adoptionOperationIds
     ? nativeRenderReceiptId({ requestId: request.requestId, taskId: request.taskId, screenId: result.screenId!,
         rootNodeId: result.nativeRootNodeId, operationIds: result.adoptionOperationIds }) : undefined;
-  renderAckDiagnostic({ stage: "ui", event: "late_ack_observed", eventAtMs: Date.now(), taskId: request.taskId,
+  renderAckDiagnostic({ stage: "ui", event: request.reconcileOnly ? "late_reconciliation_observed" : "late_ack_observed", eventAtMs: Date.now(), taskId: request.taskId,
     taskGeneration: request.taskGeneration, taskGenerationHash: fw7CorrelationHash(request.taskGeneration),
     requestId: request.requestId, requestIdHash: fw7CorrelationHash(request.requestId),
     screenId: result.screenId ?? expectedScreenId, responseType: result.type,
@@ -819,8 +891,11 @@ function receiveLateRenderMessage(event: MessageEvent): void {
     ownershipValidated: Boolean(evidence && identityMatches), checkpointState: "resume_reconciliation_required",
     rejectionStage: evidence && identityMatches ? "late_after_deadline" : "late_receipt_invalid",
     reason: evidence && identityMatches ? "valid_receipt_arrived_after_ui_timeout" : "late_response_not_accepted" });
-  try { observer.onDiagnostic?.({ boundary: evidence && identityMatches ? "ui_late_ack_received" : "ui_late_ack_rejected",
-    outcome: evidence && identityMatches ? "completed" : "failed", eventAtMs: Date.now(), uiBuildId: observer.uiBuildId,
+  try { observer.onDiagnostic?.({ boundary: request.reconcileOnly
+      ? result.success && identityMatches ? "ui_reconciliation_received" : "ui_reconciliation_failed"
+      : evidence && identityMatches ? "ui_late_ack_received" : "ui_late_ack_rejected",
+    outcome: request.reconcileOnly ? result.success && identityMatches ? "completed" : "failed"
+      : evidence && identityMatches ? "completed" : "failed", eventAtMs: Date.now(), uiBuildId: observer.uiBuildId,
     pluginBuildId: result.pluginBuildId, nativeRootNodeId: result.nativeRootNodeId,
     nativeParentNodeId: result.nativeParentNodeId, receiptId, rootAttached: Boolean(evidence),
     ownershipValidated: Boolean(evidence && identityMatches), rejectionStage: evidence && identityMatches ? undefined : "late_receipt_invalid",

@@ -59,7 +59,21 @@ const activeRenders = new WeakSet<RendererFigmaApi>();
 export async function renderDesignProgramLocal(
   api: RendererFigmaApi,
   value: unknown,
-  scope: { taskId: string; documentId: string; pageId: string; executor: Pick<FigmaToolExecutor, "registerRenderedGeneration">; assets?: VisualAsset[]; assertCurrentScope?: () => void; requestId?: string; expectedRootNodeId?: string; onProgress?: (stage: string, details?: Record<string, unknown>) => void; rootReceipt?: { read(): string; write(nodeId: string): void }; lookupNode?: (nodeId: string) => Promise<BaseNode | null>; contextReuse?: () => ReturnType<typeof prepareContextReuse> },
+  scope: {
+    taskId: string;
+    documentId: string;
+    pageId: string;
+    executor: Pick<FigmaToolExecutor, "registerRenderedGeneration">;
+    assets?: VisualAsset[];
+    assertCurrentScope?: () => void;
+    requestId?: string;
+    expectedRootNodeId?: string;
+    reconcileOnly?: boolean;
+    onProgress?: (stage: string, details?: Record<string, unknown>) => void;
+    rootReceipt?: { read(): string; write(nodeId: string): void };
+    lookupNode?: (nodeId: string) => Promise<BaseNode | null>;
+    contextReuse?: () => ReturnType<typeof prepareContextReuse>;
+  },
 ): Promise<LocalProgramRenderResult> {
   const { taskId, documentId, pageId, executor, assertCurrentScope } = scope;
   if (!/^[A-Za-z0-9_-]{8,60}$/u.test(taskId))
@@ -181,10 +195,14 @@ export async function renderDesignProgramLocal(
     if (existing.length > screenIds.size ||
         new Set(existing.map((node) => node.getPluginData("fad.multi-screen.screen-id"))).size !== existing.length)
       return fail("native_root_identity_conflict", "Multiple native roots match the saved screen. Inspect them before resuming.");
+    if (scope.reconcileOnly && existing.length !== screenIds.size)
+      return fail("native_reconciliation_root_missing", "Read-only reconciliation did not find the exact saved native root. No new render was started.");
     const receipt = scope.rootReceipt?.read() || undefined;
     const expectedRoot = receipt ?? scope.expectedRootNodeId;
     if (receipt && scope.expectedRootNodeId && receipt !== scope.expectedRootNodeId)
       return fail("native_root_identity_conflict", "Saved native root identities disagree. Inspect the original screen before resuming.");
+    if (scope.reconcileOnly && (!receipt || !existing.some(({ id }) => id === receipt)))
+      return fail("native_reconciliation_receipt_missing", "Read-only reconciliation could not match the page receipt to the uniquely owned root. No new render was started.");
     if (expectedRoot && !existing.some(({ id }) => id === expectedRoot)) {
       confirmedRootId = expectedRoot;
       confirmedScreenId = compiled.batch.screens[0]?.id;
@@ -206,6 +224,9 @@ export async function renderDesignProgramLocal(
       }
       if (node.type !== "FRAME" || owner !== taskId || !hasIdentity(node))
         return fail("ownership_conflict", "The native batch already has a root outside this task's expected ownership or page.");
+      if (scope.reconcileOnly && (node.getPluginData(TASK_KEY) !== taskId || node.getPluginData(BUILT_KEY) !== "1" ||
+          !node.getPluginData(PROGRAM_GEOMETRY_KEY) || scope.rootReceipt?.read() !== node.id))
+        return fail("native_reconciliation_incomplete", "The saved root lacks complete ownership, build, geometry or page-receipt evidence. No new render was started.");
       confirmedRootId = node.id;
       confirmedScreenId = node.getPluginData("fad.multi-screen.screen-id") || compiled.batch.screens[0]?.id;
       attachedNodeCount = countAttachedNodes(node.id);
@@ -237,7 +258,7 @@ export async function renderDesignProgramLocal(
           children: native.children, assets, compareText: candidate.getPluginData("fad.generation.commit") !== "complete",
           components: compiled.batch.designSystem?.components,
         },
-        checkReceipt: Boolean(source.compositionV1 && candidate.getPluginData(PROGRAM_GEOMETRY_KEY)),
+        checkReceipt: scope.reconcileOnly || Boolean(source.compositionV1 && candidate.getPluginData(PROGRAM_GEOMETRY_KEY)),
         verifyLayoutSizing: true,
       }, {
         assertCurrentScope: verifyScope,
@@ -260,14 +281,24 @@ export async function renderDesignProgramLocal(
         return fail("native_geometry_failed", "The original attached root was retained; native readback found a structural or geometry mismatch.",
           describeProgramGeometryFindings(candidate, report.findings, screenId));
     }
-    const grounding = !existing.length ? await scope.contextReuse?.() : undefined;
+    const grounding = !scope.reconcileOnly && !existing.length ? await scope.contextReuse?.() : undefined;
     verifyScope();
     let linkedFills = 0;
     let contextualInstances = 0;
     const renderStarted = Date.now();
-    progress("renderer_started", { nodeCount: compiled.nodeCount });
     let operationCount = 0;
-    const rendered = await renderMultiScreenDesign(api, compiled.batch, {
+    let renderedBatchId = compiled.batch.id;
+    let renderedFailedScreens = 0;
+    let renderedTotalScreens = compiled.batch.screens.length;
+    let renderedScreens: Array<{ id: string; nodeId?: string; status: "generated" | "failed"; error?: string }>;
+    let fontFallback = false;
+    if (scope.reconcileOnly) {
+      renderedScreens = existing.map((node) => ({ id: node.getPluginData("fad.multi-screen.screen-id"),
+        nodeId: node.id, status: "generated" }));
+      trace("reconciliation_only_verified", { rootNodeId: existing[0]?.id, screenId: existing[0]?.getPluginData("fad.multi-screen.screen-id"), operationCount: 0 });
+    } else {
+      progress("renderer_started", { nodeCount: compiled.nodeCount });
+      const rendered = await renderMultiScreenDesign(api, compiled.batch, {
       resume: true,
       preserveSelection: true,
       verifyPlacement: true,
@@ -452,10 +483,18 @@ export async function renderDesignProgramLocal(
             targetNodeId: report.findings[0]?.nodeId, parentId: report.findings[0]?.parentId, readbackReceipt: report.receipt });
         if (!reused) root.setPluginData(PROGRAM_GEOMETRY_KEY, report.receipt);
       },
-    });
+      });
+      renderedBatchId = rendered.batchId;
+      renderedFailedScreens = rendered.failedScreens;
+      renderedTotalScreens = rendered.totalScreens;
+      renderedScreens = rendered.screens;
+      fontFallback = rendered.fontSelections.some(({ fellBack }) => fellBack);
+    }
     verifyScope();
-    const renderMs = Math.max(0, Date.now() - renderStarted);
-    progress("renderer_completed", { renderMs, nodeCount: compiled.nodeCount, operationCount });
+    const renderMs = scope.reconcileOnly ? 0 : Math.max(0, Date.now() - renderStarted);
+    progress(scope.reconcileOnly ? "reconciliation_completed" : "renderer_completed", {
+      renderMs, nodeCount: compiled.nodeCount, operationCount, reconcileOnly: Boolean(scope.reconcileOnly),
+    });
     if (incompleteGeometry) {
       const failureRoot = confirmedRootId
         ? api.currentPage.children.find((node) => node.id === confirmedRootId)
@@ -474,14 +513,14 @@ export async function renderDesignProgramLocal(
                 message: `Native geometry or ownership differs at ${nodeId}; parent=${parentId ?? "missing"}.`, severity: "error" as const,
               }));
         })());
-    if (rendered.failedScreens > 0 || rendered.screens.some((screen) => screen.status !== "generated"))
-      return fail("native_render_incomplete", `${rendered.failedScreens} of ${rendered.totalScreens} screens did not render. ${rendered.screens.flatMap((screen) => screen.error ? [`${screen.id}: ${screen.error}`] : []).join(" ")}`);
+    if (renderedFailedScreens > 0 || renderedScreens.some((screen) => screen.status !== "generated"))
+      return fail("native_render_incomplete", `${renderedFailedScreens} of ${renderedTotalScreens} screens did not render. ${renderedScreens.flatMap((screen) => screen.error ? [`${screen.id}: ${screen.error}`] : []).join(" ")}`);
 
     const roots: Array<{ screenId: string; nodeId: string; ref: string }> = [];
     const adoptionRoots: NativeGenerationAdoption["roots"] = [];
     const refOwners = new Map<string, string>();
     for (const screen of parsedProgram.data.screens) {
-      const result = rendered.screens.find((candidate) => candidate.id === screen.id);
+      const result = renderedScreens.find((candidate) => candidate.id === screen.id);
       const matches = result?.nodeId ? api.currentPage.children.filter((node) => node.id === result.nodeId) : [];
       if (matches.length !== 1 || matches[0]?.type !== "FRAME")
         return { success: false, code: "ambiguous_rendered_root", findings: [{ code: "ambiguous_rendered_root", path: `screens.${screen.id}`, message: "A unique native Frame root could not be verified.", severity: "error" }] };
@@ -540,17 +579,20 @@ export async function renderDesignProgramLocal(
       taskId,
       documentId,
       pageId,
-      batchId: rendered.batchId,
+      batchId: renderedBatchId,
+      ...(scope.reconcileOnly ? { reconcileOnly: true as const } : {}),
       roots: adoptionRoots,
     });
     const registrationMs = Math.max(0, Date.now() - registrationStarted);
-    progress("adoption_registration_completed", { nativeRootNodeId: roots[0]?.nodeId,
+    progress(scope.reconcileOnly ? "adoption_receipt_confirmed" : "adoption_registration_completed", { nativeRootNodeId: roots[0]?.nodeId,
       nativeParentNodeId: pageId, nativeNodeCount: registration.registeredRefs,
-      operationCount: registration.operationIds.length, durationMs: registrationMs });
-    progress("adoption_persistence_completed", { nativeRootNodeId: roots[0]?.nodeId,
+      operationCount: registration.operationIds.length, durationMs: registrationMs,
+      readOnlyReconciliation: Boolean(scope.reconcileOnly) });
+    progress(scope.reconcileOnly ? "adoption_state_confirmed" : "adoption_persistence_completed", { nativeRootNodeId: roots[0]?.nodeId,
       nativeParentNodeId: pageId, nativeNodeCount: registration.registeredRefs,
-      durationMs: registration.persistenceMs });
-    trace("adoption_acknowledged", { roots, operationIds: registration.operationIds });
+      durationMs: registration.persistenceMs, persistenceWritten: !scope.reconcileOnly });
+    trace(scope.reconcileOnly ? "adoption_reconciliation_verified" : "adoption_acknowledged", { roots, operationIds: registration.operationIds,
+      readOnly: Boolean(scope.reconcileOnly) });
     if (registration.registeredRefs !== adoptionRoots.reduce((count, root) => count + root.nodes.length, 0))
       return { success: false, code: "incomplete_ownership_registration", findings: [{ code: "incomplete_ownership_registration", path: "screens", message: "The scoped tool executor did not register every verified renderer node.", severity: "error" }] };
     if (grounding) {
@@ -561,9 +603,9 @@ export async function renderDesignProgramLocal(
       trace("fw2_native_reuse_verified", { linkedFills, contextualInstances, findingCodes: grounding.findings.map(({ code }) => code) });
     }
     return {
-      success: true, batchId: rendered.batchId, roots, nodeCount: compiled.nodeCount, registeredRefs: registration.registeredRefs,
+      success: true, batchId: renderedBatchId, roots, nodeCount: compiled.nodeCount, registeredRefs: registration.registeredRefs,
       operationIds: registration.operationIds, fingerprint: compiled.fingerprint, geometryVersion: NATIVE_GEOMETRY_VERSION,
-      fontFallback: rendered.fontSelections.some(({ fellBack }) => fellBack), geometryRepairs, geometryReadbacks,
+      fontFallback, geometryRepairs, geometryReadbacks,
       contextFindings: grounding?.findings,
       timingsMs: { parse: parseMs, compile: compileMs, render: renderMs, registration: registrationMs, persistence: registration.persistenceMs, geometry: geometryMs },
     };

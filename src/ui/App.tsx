@@ -2700,7 +2700,7 @@ export default function App({ initialView = "home" }: { initialView?: PluginView
             pageId: progress.pageId, attached: true, acknowledged: false });
           setChatActivity(`Native screen ${screenId} is attached on its planned page; waiting for the render acknowledgement.`);
         },
-        renderProgram: async (program, requestId, expectedRootNodeId, contextTicket, taskGeneration, signal, onProgress, onDiagnostic) => {
+        renderProgram: async (program, requestId, expectedRootNodeId, contextTicket, taskGeneration, signal, onProgress, onDiagnostic, reconcileOnly = false) => {
           checkChatSession();
           const response = await renderDesignProgramBridge({
             type: "design-program-render",
@@ -2710,6 +2710,7 @@ export default function App({ initialView = "home" }: { initialView?: PluginView
             documentId: task.documentId,
             brandKit: task.brandKit,
             expectedRootNodeId,
+            ...(reconcileOnly ? { reconcileOnly: true as const } : {}),
             contextTicket,
             program,
           }, { signal, onProgress, onDiagnostic });
@@ -2718,8 +2719,10 @@ export default function App({ initialView = "home" }: { initialView?: PluginView
             const screenId = response.screenId ?? program.screens[0]!.id;
             setLiveNativeRenderProgress({ taskId: task.id, taskGeneration, screenId,
               nativeRootNodeId: response.nativeRootNodeId, nativeParentNodeId: response.nativeParentNodeId,
-              pageId: response.nativeParentNodeId, attached: true, acknowledged: true });
-            setChatActivity(`Native screen ${screenId} was acknowledged; saving its task checkpoint before geometry readback.`);
+              pageId: response.nativeParentNodeId, attached: true, acknowledged: !reconcileOnly });
+            setChatActivity(reconcileOnly
+              ? `The existing native screen ${screenId} was reconciled; saving its task checkpoint before geometry readback.`
+              : `Native screen ${screenId} was acknowledged; saving its task checkpoint before geometry readback.`);
           }
           return response;
         },

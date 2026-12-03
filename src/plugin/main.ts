@@ -439,6 +439,7 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
   }
   if (message.data.type === "design-program-render") {
     const request = message.data;
+    const reconciliationMarker = request.reconcileOnly ? { reconcileOnly: true as const } : {};
     const smokeAuthorization = request.pr1NativeSmokeAuthorization;
     if (smokeAuthorization) {
       const fixtureMatches = smokeAuthorization.fixtureDigest === pr1NativeSmokeFixtureDigest(smokeAuthorization.fixture) &&
@@ -462,6 +463,7 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
         send({
           type: "design-program-render-result", requestId: request.requestId, taskId: request.taskId,
           ...(request.taskGeneration ? { taskGeneration: request.taskGeneration } : {}),
+          ...reconciliationMarker,
           success: false, errorCode: !scopeMatches ? "pr1_smoke_scope_rejected" : "pr1_smoke_fixture_rejected",
           uiBuildId: request.uiBuildId ?? "missing", pluginBuildId: FW7_BUILD_ID,
           findings: [{ code: !scopeMatches ? "pr1_smoke_scope_rejected" : "pr1_smoke_fixture_rejected",
@@ -477,6 +479,28 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
     const page = figma.currentPage;
     const pageId = page.id;
     const screenId = request.program.screens[0]?.id;
+    if (request.reconcileOnly && screenId) {
+      const unresolvedPriorRequest = [...renderAckHeartbeats.entries()].find(([priorRequestId, entry]) =>
+        priorRequestId !== request.requestId && entry.taskId === request.taskId && entry.screenId === screenId &&
+        entry.pageId === pageId && !(entry.rootNodeId && entry.parentNodeId && entry.receiptId));
+      if (unresolvedPriorRequest) {
+        console.info("[FAD_NATIVE_RENDER_ACK] " + JSON.stringify({ stage: "plugin", event: "reconciliation_blocked_busy",
+          eventAtMs: Date.now(), taskId: request.taskId, taskGenerationHash: fw7CorrelationHash(request.taskGeneration),
+          requestIdHash: fw7CorrelationHash(request.requestId), priorRequestIdHash: fw7CorrelationHash(unresolvedPriorRequest[0]),
+          screenId, pageId, uiBuildId: request.uiBuildId ?? "missing", pluginBuildId: FW7_BUILD_ID,
+          rejectionStage: "prior_native_operation_unresolved", reason: "no_completed_native_receipt" }));
+        send({
+          type: "design-program-render-result", requestId: request.requestId, taskId: request.taskId,
+          ...(request.taskGeneration ? { taskGeneration: request.taskGeneration } : {}),
+          ...reconciliationMarker,
+          success: false, errorCode: "native_reconciliation_busy", screenId,
+          uiBuildId: request.uiBuildId ?? "missing", pluginBuildId: FW7_BUILD_ID,
+          findings: [{ code: "native_reconciliation_busy", path: "recovery.prior_operation",
+            message: "An earlier native request on this task and page has not produced a complete receipt. No reconciliation or render was started.", severity: "error" }],
+        });
+        return;
+      }
+    }
     const pluginStartedAt = Date.now();
     let progressSequence = 0;
     let nativeOperationCount = 0;
@@ -496,6 +520,7 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
       requestIdHash: fw7CorrelationHash(request.requestId), screenId,
       requestType: request.type, responseType: "design-program-render-result",
       uiBuildId: request.uiBuildId ?? "missing", pluginBuildId: FW7_BUILD_ID,
+      operationMode: request.reconcileOnly ? "read_only_reconciliation" : "native_render",
       nativeRootNodeId: observedRootNodeId, nativeParentNodeId: observedParentNodeId,
       nativeNodeCount: observedNodeCount, receiptId: activeReceiptId,
       checkpointState: "pending_ui_checkpoint", ...data,
@@ -540,6 +565,7 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
         requestId: request.requestId,
         taskId: request.taskId,
         ...(request.taskGeneration ? { taskGeneration: request.taskGeneration } : {}),
+        ...reconciliationMarker,
         screenId: screenId!, stage, sequence: progressSequence, eventAtMs,
         ...(activeStage ? { activeStage } : {}),
         elapsedMs: Math.max(0, eventAtMs - pluginStartedAt),
@@ -569,13 +595,15 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
       heartbeatEntry = undefined;
     };
     reportRenderAck({ event: "request_received", buildMatch: request.uiBuildId === FW7_BUILD_ID,
-      taskGenerationHash: fw7CorrelationHash(request.taskGeneration), dispatchState: "received" });
+      taskGenerationHash: fw7CorrelationHash(request.taskGeneration), dispatchState: "received",
+      operationMode: request.reconcileOnly ? "read_only_reconciliation" : "native_render" });
     if (!request.uiBuildId || request.uiBuildId !== FW7_BUILD_ID) {
       const errorCode = "runtime_build_mismatch";
       reportRenderAck({ event: "request_rejected", rejectionStage: "build_identity", reason: errorCode, attached: false, receiptProduced: false, ownershipValidated: false });
       send({
         type: "design-program-render-result", requestId: request.requestId, taskId: request.taskId,
         ...(request.taskGeneration ? { taskGeneration: request.taskGeneration } : {}),
+        ...reconciliationMarker,
         success: false, errorCode, uiBuildId: request.uiBuildId ?? "missing", pluginBuildId: FW7_BUILD_ID,
         findings: [{ code: errorCode, path: "runtime.buildId", message: "Reload the UI and Figma plugin so both render runtimes use the same build.", severity: "error" }],
       });
@@ -583,7 +611,7 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
     }
     if (!screenId) {
       send({ type: "design-program-render-result", requestId: request.requestId, taskId: request.taskId,
-        ...(request.taskGeneration ? { taskGeneration: request.taskGeneration } : {}), success: false,
+        ...(request.taskGeneration ? { taskGeneration: request.taskGeneration } : {}), ...reconciliationMarker, success: false,
         errorCode: "screen_identity_missing", uiBuildId: request.uiBuildId, pluginBuildId: FW7_BUILD_ID,
         findings: [{ code: "screen_identity_missing", path: "program.screens", message: "The render request has no screen identity.", severity: "error" }] });
       return;
@@ -623,6 +651,7 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
         assertCurrentScope,
         requestId: request.requestId,
         expectedRootNodeId: request.expectedRootNodeId,
+        reconcileOnly: request.reconcileOnly === true,
         onProgress: (stage, details) => emitRenderProgress(stage, details),
         rootReceipt: {
           read: () => page.getPluginData(receiptKey),
@@ -636,7 +665,7 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
         observedRootNodeId = attachedRoot?.id ?? result.nativeRootNodeId;
         observedParentNodeId = parentId;
         observedNodeCount = result.attachedNodeCount;
-        reportRenderAck({ event: "render_failed", rejectionStage: result.code, reason: result.code,
+        reportRenderAck({ event: request.reconcileOnly ? "reconciliation_failed" : "render_failed", rejectionStage: result.code, reason: result.code,
           nativeRootNodeId: result.nativeRootNodeId, nativeParentNodeId: parentId,
           attached: Boolean(attachedRoot && parentId === pageId),
           attachedNodeCount: result.attachedNodeCount, receiptProduced: false, receiptValid: false,
@@ -648,6 +677,7 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
           requestId: request.requestId,
           taskId: request.taskId,
           ...(request.taskGeneration ? { taskGeneration: request.taskGeneration } : {}),
+          ...reconciliationMarker,
           success: false,
           errorCode: result.code,
           uiBuildId: request.uiBuildId,
@@ -677,14 +707,14 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
       observedNodeCount = result.registeredRefs;
       activeReceiptId = nativeRenderReceiptId({ requestId: request.requestId, taskId: request.taskId,
         screenId: root.screenId, rootNodeId: root.nodeId, operationIds: result.operationIds });
-      emitRenderProgress("ack_dispatching", { receiptId: activeReceiptId, nativeRootNodeId: root.nodeId,
+      emitRenderProgress(request.reconcileOnly ? "reconciliation_response_dispatching" : "ack_dispatching", { receiptId: activeReceiptId, nativeRootNodeId: root.nodeId,
         nativeParentNodeId: nativeRoot.parent.id, nativeNodeCount: result.registeredRefs });
       if (heartbeatEntry) {
         heartbeatEntry.rootNodeId = root.nodeId;
         heartbeatEntry.parentNodeId = nativeRoot.parent.id;
         heartbeatEntry.receiptId = activeReceiptId;
       }
-      reportRenderAck({ event: "render_succeeded", nativeRootNodeId: root.nodeId,
+      reportRenderAck({ event: request.reconcileOnly ? "reconciliation_succeeded" : "render_succeeded", nativeRootNodeId: root.nodeId,
         nativeParentNodeId: nativeRoot.parent.id, receiptId: activeReceiptId, pageId, attached: true, receiptProduced: true,
         receiptValid, ownershipValidated: true, nativeNodeCount: result.registeredRefs,
         adoptionOperationCount: result.operationIds.length, rendererGeometryReadback: "complete",
@@ -695,6 +725,7 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
         requestId: request.requestId,
         taskId: request.taskId,
         ...(request.taskGeneration ? { taskGeneration: request.taskGeneration } : {}),
+        ...reconciliationMarker,
         success: true,
         screenId: root.screenId,
         nativeRootNodeId: root.nodeId,
@@ -715,11 +746,11 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
           ...(result.contextFindings ?? []),
         ] } : {}),
       });
-      reportRenderAck({ event: "ack_dispatched", dispatchAtMs: Date.now(), receiptId: activeReceiptId,
+      reportRenderAck({ event: request.reconcileOnly ? "reconciliation_response_dispatched" : "ack_dispatched", dispatchAtMs: Date.now(), receiptId: activeReceiptId,
         nativeRootNodeId: root.nodeId, nativeParentNodeId: nativeRoot.parent.id, attached: true,
         receiptProduced: true, receiptValid: true, ownershipValidated: true, pageId,
         checkpointState: "awaiting_ui_and_task_checkpoint" });
-      emitRenderProgress("ack_posted", { receiptId: activeReceiptId, nativeRootNodeId: root.nodeId,
+      emitRenderProgress(request.reconcileOnly ? "reconciliation_response_posted" : "ack_posted", { receiptId: activeReceiptId, nativeRootNodeId: root.nodeId,
         nativeParentNodeId: nativeRoot.parent.id, nativeNodeCount: result.registeredRefs });
     } catch (error) {
       const staleScope = error instanceof Error && error.message === "stale_document_scope";
@@ -736,7 +767,7 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
                 ? "The referenced pinned assets exceed the local renderer's safe bundle limit. Use fewer or smaller assets, then resume; no screen was adopted."
                 : "A pinned Brand Kit asset failed local format or provenance validation; no screen was adopted."
           : "The local native renderer could not confirm this screen.";
-      reportRenderAck({ event: "render_exception", rejectionStage: "plugin_renderer", reason: failureCode,
+      reportRenderAck({ event: request.reconcileOnly ? "reconciliation_exception" : "render_exception", rejectionStage: "plugin_renderer", reason: failureCode,
         attached: Boolean(observedRootNodeId), receiptProduced: Boolean(activeReceiptId), ownershipValidated: false,
         rendererGeometryReadback: "unknown", taskNativeReadback: "pending" });
       awaitingUiAck = true;
@@ -745,6 +776,7 @@ figma.ui.onmessage = async (rawMessage: unknown) => {
         requestId: request.requestId,
         taskId: request.taskId,
         ...(request.taskGeneration ? { taskGeneration: request.taskGeneration } : {}),
+        ...reconciliationMarker,
         success: false,
         errorCode: failureCode,
         uiBuildId: request.uiBuildId,

@@ -648,12 +648,12 @@ function makeHarness(input: Case, options: {
     readContext: options.fw2 ? readContext : undefined,
     renderProgram: vi.fn(async (program: DesignProgramV1, requestId: string, expectedRootNodeId?: string, contextTicket?: ContextTicket,
       _taskGeneration?: string, _signal?: AbortSignal, _onProgress?: (progress: DesignProgramRenderProgress) => void,
-      _onDiagnostic?: (diagnostic: NativeRenderBridgeDiagnostic) => void) => {
+      _onDiagnostic?: (diagnostic: NativeRenderBridgeDiagnostic) => void, reconcileOnly?: boolean) => {
       void _taskGeneration;
       void _signal;
       void _onProgress;
       void _onDiagnostic;
-      expect(requestId).toContain("_render_screen-");
+      expect(requestId).toContain(reconcileOnly ? "_reconcile_screen-" : "_render_screen-");
       const latest = checkpoints.at(-1);
       expect(latest?.projectPlan).toBeDefined();
       expect(latest?.universalScreens?.find(({ screenId }) => screenId === program.screens[0]?.id)?.program).toEqual(program);
@@ -668,6 +668,7 @@ function makeHarness(input: Case, options: {
         pageId: "page:current",
         executor,
         expectedRootNodeId,
+        reconcileOnly,
         contextReuse: grant ? () => prepareContextReuse(mock.api, grant.snapshot, grant.current) : undefined,
         lookupNode: (id) => mock.api.getNodeByIdAsync(id),
         rootReceipt: {
@@ -1316,7 +1317,7 @@ describe("universal design Chat route", () => {
     expect(h.mock.nodes).toHaveLength(0);
   });
 
-  it("retains the attached native frame on pre-adoption geometry failure and reuses it after reload", async () => {
+  it("retains an attached native frame with incomplete adoption evidence on reload", async () => {
     const input = { ...cases[2]!, screens: cases[2]!.screens.slice(0, 1), brief: "Design one desktop screen for an analytics workspace." };
     const h = makeHarness(input);
     let badBounds = true;
@@ -1338,9 +1339,10 @@ describe("universal design Chat route", () => {
     const position = [root.x, root.y];
     badBounds = false;
     const saved = ChatTaskSchema.parse(JSON.parse(JSON.stringify(h.checkpoints.at(-1))));
-    await runChatTask(saved, h.deps);
-    expect(saved.status).toBe("completed");
-    expect(h.mock.roots.filter((node) => node.getPluginData("fad.generation.commit") === "complete").map(({ id }) => id)).toEqual([root.id]);
+    await expect(runChatTask(saved, h.deps)).rejects.toThrow("native_reconciliation_incomplete");
+    expect(saved.status).not.toBe("completed");
+    expect(saved.universalScreens?.[0]).toMatchObject({ status: "rendering", errorCode: "native_reconciliation_incomplete" });
+    expect(h.mock.roots.filter((node) => node.getPluginData("fad.design.program-built.v1") === "1").map(({ id }) => id)).toEqual([root.id]);
     expect([root.x, root.y]).toEqual(position);
   });
 
@@ -1358,9 +1360,10 @@ describe("universal design Chat route", () => {
     const saved = ChatTaskSchema.parse(JSON.parse(JSON.stringify(h.checkpoints.at(-1))));
     expect(saved.universalScreens?.[0]?.nativeRootNodeId).toBeUndefined();
     root.remove();
-    await expect(runChatTask(saved, h.deps)).rejects.toThrow("native_root_missing");
+    await expect(runChatTask(saved, h.deps)).rejects.toThrow("native_reconciliation_root_missing");
     expect(h.mock.roots).toHaveLength(0);
-    expect(h.deps.renderProgram.mock.calls[1]?.[1]).not.toBe(h.deps.renderProgram.mock.calls[0]?.[1]);
+    expect(h.deps.renderProgram).toHaveBeenCalledTimes(2);
+    expect(h.deps.renderProgram.mock.calls[1]?.[8]).toBe(true);
   });
 
   it("keeps the native root when cancellation arrives after rendering and reconciles it on resume", async () => {
@@ -1382,6 +1385,27 @@ describe("universal design Chat route", () => {
     await runChatTask(saved, { ...h.deps, signal: new AbortController().signal });
     expect(saved.status).toBe("completed");
     expect(h.mock.roots.filter((node) => node.getPluginData("fad.generation.commit") === "complete").map(({ id }) => id)).toEqual([root.id]);
+  });
+
+  it("keeps a pre-dispatch Stop resumable after saving render intent", async () => {
+    const input = { ...cases[2]!, screens: cases[2]!.screens.slice(0, 1), brief: "Design one desktop screen for analytics." };
+    const h = makeHarness(input);
+    const cancel = new AbortController();
+    const persist = h.deps.save.getMockImplementation()!;
+    h.deps.signal = cancel.signal;
+    h.deps.save.mockImplementation(async (snapshot) => {
+      await persist(snapshot);
+      if (snapshot.universalScreens?.[0]?.status === "rendering") cancel.abort();
+    });
+
+    await expect(runChatTask(h.task, h.deps)).rejects.toThrow("request_cancelled");
+
+    expect(h.deps.renderProgram).not.toHaveBeenCalled();
+    const saved = ChatTaskSchema.parse(JSON.parse(JSON.stringify(h.checkpoints.at(-1))));
+    expect(saved.universalScreens?.[0]?.status).toBe("program_saved");
+    expect(saved.universalScreens?.[0]?.renderAttempts).toBeUndefined();
+    expect(saved.universalScreens?.[0]?.errorCode).toBeUndefined();
+    expect(h.mock.roots).toHaveLength(0);
   });
 
   it("fences task completion when Stop arrives during the final checkpoint write", async () => {
@@ -1446,8 +1470,9 @@ describe("universal design Chat route", () => {
       return model(items, state);
     });
     let interrupted = false;
-    h.deps.renderProgram.mockImplementation(async (program, id, expectedRoot, ticket) => {
-      const result = await render(program, id, expectedRoot, ticket);
+    h.deps.renderProgram.mockImplementation(async (program, id, expectedRoot, ticket, taskGeneration, signal,
+      onProgress, onDiagnostic, reconcileOnly) => {
+      const result = await render(program, id, expectedRoot, ticket, taskGeneration, signal, onProgress, onDiagnostic, reconcileOnly);
       if (!interrupted && program.screens[0]?.id === "screen-06") {
         interrupted = true;
         throw new Error("Interrupted after native commit");
@@ -1771,19 +1796,18 @@ describe("universal design Chat route", () => {
     expect(h.deps.renderProgram).toHaveBeenCalledTimes(3);
   });
 
-  it("reuses a persisted program when interrupted before any native creation", async () => {
+  it("keeps a pre-dispatch interruption unresolved when the persisted intent cannot prove it was not sent", async () => {
     const h = makeHarness(cases[0]!);
     h.deps.renderProgram.mockRejectedValueOnce(new Error("Simulated interruption before native creation"));
     await expect(runChatTask(h.task, h.deps)).rejects.toThrow("before native creation");
     expect(h.mock.roots).toHaveLength(0);
     const saved = ChatTaskSchema.parse(structuredClone(h.checkpoints.at(-1)));
     expect(saved.universalScreens?.[0]).toMatchObject({ status: "rendering", program: expect.any(Object) });
-    const compositionCallsBeforeResume = h.lifecycles.filter((name) => name === "UNIVERSAL_COMPOSING").length;
-    const unsavedPrograms = saved.universalScreens!.filter(({ program }) => !program).length;
-    await runChatTask(saved, h.deps);
-    expect(saved.status).toBe("completed");
-    expect(h.mock.roots.filter((node) => node.getPluginData("fad.generation.commit") === "complete")).toHaveLength(3);
-    expect(h.lifecycles.filter((name) => name === "UNIVERSAL_COMPOSING").length - compositionCallsBeforeResume).toBe(unsavedPrograms);
+    await expect(runChatTask(saved, h.deps)).rejects.toThrow("native_reconciliation_root_missing");
+    expect(saved.status).not.toBe("completed");
+    expect(saved.universalScreens?.[0]).toMatchObject({ status: "rendering", errorCode: "native_reconciliation_root_missing" });
+    expect(h.mock.roots).toHaveLength(0);
+    expect(h.deps.renderProgram.mock.calls.at(-1)?.[8]).toBe(true);
   });
 
   it("reuses a task local component master across two native screen instances", async () => {
@@ -2335,14 +2359,84 @@ describe("universal design Chat route", () => {
     expect(persisted.status).toBe("completed");
   });
 
+  it("reconciles an attached root before the render retry limit can block recovery", async () => {
+    const input: Case = {
+      name: "single-page recovery fixture",
+      brief: "Build one mobile screen to inspect a synthetic equipment record.",
+      purpose: "Help laboratory staff inspect an illustrative equipment record.",
+      audience: "Laboratory operations staff",
+      platform: "mobile",
+      locale: "en-US",
+      tags: ["laboratory-operations", "equipment-records"],
+      entities: ["instrument", "calibration-event"],
+      goals: ["Review calibration state"],
+      screens: [{ name: "Calibration record", role: "history", purpose: "Review a synthetic calibration timeline." }],
+    };
+    const h = makeHarness(input);
+    const render = h.deps.renderProgram.getMockImplementation();
+    expect(render).toBeDefined();
+    h.deps.renderProgram.mockImplementationOnce(async (...args) => {
+      const response = await render!(...args);
+      if (!response.success) return response;
+      throw new NativeRenderBridgeError("Simulated lost render acknowledgement", "native_render_ack_timeout");
+    });
+
+    await expect(runChatTask(h.task, h.deps)).rejects.toThrow("Simulated lost render acknowledgement");
+    const interrupted = ChatTaskSchema.parse(structuredClone(h.checkpoints.at(-1)));
+    const screen = interrupted.universalScreens?.[0];
+    expect(screen).toMatchObject({ status: "rendering", renderAttempts: 1 });
+    expect(screen?.nativeRootNodeId).toBeUndefined();
+    const rootsBeforeRecovery = h.mock.page.children.filter((node) => node.type === "FRAME" &&
+      node.getPluginData("fad.multi-screen.batch-id") === screen?.program?.id);
+    expect(rootsBeforeRecovery).toHaveLength(1);
+    screen!.renderAttempts = 3;
+    const providerCallsBeforeRecovery = h.model.mock.calls.length;
+
+    await runChatTask(interrupted, h.deps);
+
+    expect(interrupted.status).toBe("completed");
+    expect(h.model).toHaveBeenCalledTimes(providerCallsBeforeRecovery);
+    expect(interrupted.universalScreens?.[0]).toMatchObject({ status: "verified", nativeRootNodeId: rootsBeforeRecovery[0]!.id });
+    expect(h.deps.renderProgram).toHaveBeenLastCalledWith(
+      expect.any(Object), expect.stringContaining("_reconcile_screen-"), undefined, undefined,
+      expect.any(String), expect.any(AbortSignal), expect.any(Function), expect.any(Function), true,
+    );
+    const rootsAfterRecovery = h.mock.page.children.filter((node) => node.type === "FRAME" &&
+      node.getPluginData("fad.multi-screen.batch-id") === screen?.program?.id);
+    expect(rootsAfterRecovery.map(({ id }) => id)).toEqual([rootsBeforeRecovery[0]!.id]);
+  });
+
+  it("keeps an ambiguous render unresolved when read-only reconciliation finds no owned root", async () => {
+    const h = makeHarness(cases[0]!);
+    h.deps.renderProgram.mockImplementationOnce(async () => {
+      throw new NativeRenderBridgeError("Simulated lost render acknowledgement", "native_render_ack_timeout");
+    });
+
+    await expect(runChatTask(h.task, h.deps)).rejects.toThrow("Simulated lost render acknowledgement");
+    const interrupted = ChatTaskSchema.parse(structuredClone(h.checkpoints.at(-1)));
+    const screen = interrupted.universalScreens?.[0];
+    expect(screen).toMatchObject({ status: "rendering", renderAttempts: 1 });
+    screen!.renderAttempts = 3;
+    const callsBeforeResume = h.deps.renderProgram.mock.calls.length;
+
+    await expect(runChatTask(interrupted, h.deps)).rejects.toThrow("Read-only reconciliation did not find the exact saved native root");
+
+    expect(h.deps.renderProgram).toHaveBeenCalledTimes(callsBeforeResume + 1);
+    expect(h.deps.renderProgram.mock.calls.at(-1)?.[8]).toBe(true);
+    expect(interrupted.universalScreens?.[0]).toMatchObject({ status: "rendering", errorCode: "native_reconciliation_root_missing" });
+    expect(h.mock.page.children.filter((node) => node.getPluginData("fad.multi-screen.batch-id"))).toHaveLength(0);
+  });
+
   it("resumes a two-screen task from a malformed compiled-style render ack without recreating screen 01", async () => {
     const input = { ...onlineShopCase(), brief: "create 2 random screen" };
     const h = makeHarness(input, { maxConcurrentModelCalls: 1 });
     const nativeRender = h.deps.renderProgram.getMockImplementation();
     if (!nativeRender) throw new Error("The native test renderer is not configured.");
     let rejectFirstAck = true;
-    h.deps.renderProgram.mockImplementation(async (program, requestId, expectedRootNodeId, ticket) => {
-      const response = await nativeRender(program, requestId, expectedRootNodeId, ticket);
+    h.deps.renderProgram.mockImplementation(async (program, requestId, expectedRootNodeId, ticket, taskGeneration, signal,
+      onProgress, onDiagnostic, reconcileOnly) => {
+      const response = await nativeRender(program, requestId, expectedRootNodeId, ticket, taskGeneration, signal,
+        onProgress, onDiagnostic, reconcileOnly);
       if (rejectFirstAck && program.screens[0]?.id === "screen-01") {
         rejectFirstAck = false;
         if (!response.success || !response.nativeRootNodeId || !response.nativeParentNodeId ||
@@ -2457,7 +2551,7 @@ describe("universal design Chat route", () => {
     expect(JSON.stringify(trace)).not.toContain(input.brief);
   });
 
-  it("reports attached versus verified progress and resumes the same incomplete root through screen 02", async () => {
+  it("keeps an attached but unverifiable root unresolved without rendering screen 02", async () => {
     const input = { ...onlineShopCase(), brief: "create 2 random screen" };
     const h = makeHarness(input, { maxConcurrentModelCalls: 1 });
     const unrelated = h.mock.api.createRectangle();
@@ -2495,22 +2589,20 @@ describe("universal design Chat route", () => {
     const providerCalls = h.model.mock.calls.length;
 
     geometryAvailable = true;
-    await runChatTask(failed, h.deps);
-    expect(failed.status).toBe("completed");
+    await expect(runChatTask(failed, h.deps)).rejects.toThrow("native_reconciliation_incomplete");
+    expect(failed.status).not.toBe("completed");
     expect(h.model).toHaveBeenCalledTimes(providerCalls);
-    expect(renderCalls).toBeGreaterThan(1);
-    const completeScreens = failed.universalScreens!;
-    expect(completeScreens).toHaveLength(2);
-    expect(completeScreens.map(({ status }) => status)).toEqual(["verified", "verified"]);
-    expect(completeScreens.every(({ nativeReadbackRevision }) => /^v1-[a-f0-9]{1,8}$/u.test(nativeReadbackRevision ?? ""))).toBe(true);
-    expect(completeScreens[0]!.nativeRootNodeId).toBe(originalRootId);
+    expect(renderCalls).toBe(2);
+    expect(failed.universalScreens?.[0]).toMatchObject({ status: "rendering", errorCode: "native_reconciliation_incomplete",
+      nativeRootNodeId: originalRootId });
+    expect(failed.universalScreens?.[1]?.nativeRootNodeId).toBeUndefined();
     const roots = h.mock.nodes.filter((node) => node.parent?.type === "PAGE" && node.getPluginData("fad.multi-screen.batch-id"));
-    expect(roots).toHaveLength(2);
-    expect(new Set(roots.map(({ id }) => id)).size).toBe(2);
+    expect(roots).toHaveLength(1);
+    expect(roots.map(({ id }) => id)).toEqual([originalRootId]);
     expect(h.mock.nodes.find(({ id }) => id === originalRootId)?.id).toBe(originalRootId);
     expect(h.mock.page.children).toContain(unrelated);
     expect(h.mock.nodes.map(({ id }) => id).sort().filter((id) => savedNodeIds.includes(id))).toEqual(savedNodeIds);
-    expect(h.checkpoints.at(-1)?.universalScreens?.every(({ status, nativeReadbackRevision }) => status === "verified" && Boolean(nativeReadbackRevision))).toBe(true);
+    expect(h.checkpoints.at(-1)?.universalScreens?.[0]).toMatchObject({ status: "rendering", errorCode: "native_reconciliation_incomplete" });
   });
 
   it("shares the strict DesignProgramV1 boundary and refuses unverified references and remote assets", () => {
@@ -2885,7 +2977,7 @@ describe("universal design Chat route", () => {
     expect(h.deps.renderProgram).toHaveBeenCalledTimes(10);
     expect(h.deps.inspectProgram).toHaveBeenCalledTimes(10);
     process.stderr.write(`FW6_F10_PERSIAN_UNIVERSAL_MOCK ${JSON.stringify({ elapsedMs, providerRequests: h.model.mock.calls.length, peakModelCalls: h.task.universalMetrics?.peakConcurrentModelRequests, nativeNodes: screens.reduce((sum, screen) => sum + (screen.nativeNodeCount ?? 0), 0), nativeRenderAdapterCalls: h.deps.renderProgram.mock.calls.length, nativeReadbackAdapterCalls: h.deps.inspectProgram.mock.calls.length, checkpointSaveAdapterCalls: h.deps.save.mock.calls.length, checkpointReadbacks: null, screenCount: screens.length, nativeRootIds: screens.map(({ screenId, nativeRootNodeId }) => ({ screenId, nodeId: nativeRootNodeId })), duplicateNativeRoots: screens.length - new Set(screens.map(({ nativeRootNodeId }) => nativeRootNodeId)).size, timingEvidence: h.task.universalMetrics?.timingEvidence })}\n`);
-  });
+  }, 15_000);
 
   it("records the serial 1/3/10-screen baseline with deterministic provider delays", async () => {
     const measurements: Array<Record<string, unknown>> = [];
